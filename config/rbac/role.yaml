@@ -24,9 +24,16 @@ rules:
   - ""
   resources:
   - events
-  - namespaces
   - nodes
   verbs:
+  - list
+  - watch
+- apiGroups:
+  - ""
+  resources:
+  - namespaces
+  verbs:
+  - get
   - list
   - watch
 - apiGroups:

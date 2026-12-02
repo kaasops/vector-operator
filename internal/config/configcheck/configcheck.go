@@ -41,6 +41,9 @@ import (
 	vectorv1alpha1 "github.com/kaasops/vector-operator/api/v1alpha1"
 )
 
+// NameLabelValue is the app.kubernetes.io/name label of every object a configcheck creates.
+const NameLabelValue = "vector-configcheck"
+
 type ConfigCheck struct {
 	Config []byte
 
@@ -242,7 +245,7 @@ func (cc *ConfigCheck) ensureVectorConfigCheckServiceAccount(ctx context.Context
 func (cc *ConfigCheck) labelsForVectorConfigCheck() map[string]string {
 	basicLabels := map[string]string{
 		k8s.ManagedByLabelKey: "vector-operator",
-		k8s.NameLabelKey:      "vector-configcheck",
+		k8s.NameLabelKey:      NameLabelValue,
 		k8s.ComponentLabelKey: "ConfigCheck",
 	}
 	labels := k8s.MergeLabels(basicLabels, cc.Labels)
@@ -384,12 +387,7 @@ const cleanupTimeout = 30 * time.Second
 // pipelines reference secrets, the assets one holding their plaintext values.
 //
 // Deletes straight by name, with no Get first. Delete is idempotent and NotFound is
-// success, so the read bought nothing - and it could actively lose the objects: the
-// manager's client reads through the informer cache, which under --watch-name is
-// label-filtered to the operator's own objects, while configcheck objects carry
-// app.kubernetes.io/name=vector-configcheck. The Get then returned NotFound for a Secret
-// that really exists, cleanup skipped the Delete, and the plaintext copy stayed on the
-// cluster until the next operator start swept it.
+// success, so a cached read adds nothing and can miss a Secret the cache does not hold.
 //
 // ctx is detached (context.WithoutCancel) and given its own deadline, because the caller's
 // reconcile ctx may already be cancelled by the time the deferred cleanup runs - which is
@@ -463,7 +461,7 @@ func (cc *ConfigCheck) configCheckListOpts() (client.ListOptions, error) {
 func orphanSweepLabels() labels.Selector {
 	return labels.SelectorFromSet(map[string]string{
 		k8s.ManagedByLabelKey: "vector-operator",
-		k8s.NameLabelKey:      "vector-configcheck",
+		k8s.NameLabelKey:      NameLabelValue,
 		k8s.ComponentLabelKey: "ConfigCheck",
 	})
 }

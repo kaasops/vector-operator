@@ -163,6 +163,10 @@ var _ = Describe("PipelineReconciler scoped-mode rotation poll", func() {
 		Expect(r.armSecretRotationPoll(ctx, req, ctrl.Result{RequeueAfter: time.Hour}).RequeueAfter).
 			To(Equal(secretRotationPollInterval(req.NamespacedName, time.Minute)))
 
+		By("over a negative requeue from the body, which controller-runtime would not schedule")
+		Expect(r.armSecretRotationPoll(ctx, req, ctrl.Result{RequeueAfter: -time.Second}).RequeueAfter).
+			To(Equal(secretRotationPollInterval(req.NamespacedName, time.Minute)))
+
 		By("and none at all when the operator is not running scoped")
 		result, err = newReconciler(false).Reconcile(context.Background(), req)
 		Expect(err).NotTo(HaveOccurred())

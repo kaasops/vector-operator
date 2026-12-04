@@ -161,7 +161,7 @@ func (r *PipelineReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 // armSecretRotationPoll lowers result's requeue to this pipeline's poll interval when
 // scoped-mode polling applies to it.
 //
-// It only ever moves the wakeup EARLIER (a zero RequeueAfter means "no wakeup", so it
+// It only ever moves the wakeup EARLIER (a zero or negative RequeueAfter means "no wakeup", so it
 // counts as infinitely far away). The short retries the body sets for its own reasons -
 // relatedSecretsResolveRetryDelay, ReconciliationInvalidPipelinesRetryDelay - are
 // therefore kept whenever they come sooner: polling is meant to be a floor under them,
@@ -195,7 +195,7 @@ func (r *PipelineReconciler) armSecretRotationPoll(ctx context.Context, req ctrl
 		base = DefaultSecretRotationPollInterval
 	}
 	poll := secretRotationPollInterval(types.NamespacedName{Namespace: p.GetNamespace(), Name: p.GetName()}, base)
-	if result.RequeueAfter == 0 || poll < result.RequeueAfter {
+	if result.RequeueAfter <= 0 || poll < result.RequeueAfter {
 		result.RequeueAfter = poll
 	}
 	return result

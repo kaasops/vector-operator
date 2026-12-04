@@ -81,6 +81,10 @@ type PipelineReconciler struct {
 	// the Secret watch can miss a rotation outright. In default mode the watch already
 	// covers every referenced Secret, and polling would be API load buying nothing.
 	PollSecretRotation bool
+
+	// SecretRotationPollInterval is the base of that re-check (--secret-rotation-poll-interval,
+	// 10s to 24h); zero or less means DefaultSecretRotationPollInterval.
+	SecretRotationPollInterval time.Duration
 }
 
 var (
@@ -93,29 +97,26 @@ var (
 // delay since there is no user-facing spec change to wait for.
 const relatedSecretsResolveRetryDelay = 10 * time.Second
 
-// secretRotationPollBase and secretRotationPollSpread bound the interval at which a
+// DefaultSecretRotationPollInterval is the default base of the interval at which a
 // scoped operator re-checks a pipeline's referenced Secrets on its own initiative -
 // see secretRotationPollInterval for why the interval is per-pipeline rather than
 // fixed, and PollSecretRotation for when this runs at all.
-const (
-	secretRotationPollBase   = 4 * time.Minute
-	secretRotationPollSpread = 1 * time.Minute
-)
+const DefaultSecretRotationPollInterval = 4 * time.Minute
 
 // secretRotationPollInterval returns this pipeline's own poll interval: somewhere in
-// [4m, 5m), decided by a hash of its namespace/name and therefore STABLE across
+// [base, base+base/4), decided by a hash of its namespace/name and therefore STABLE across
 // operator restarts and identical on every replica.
 //
 // The spread is the point: a fixed interval would set every pipeline's timer at the same
 // instant an operator starts, so a cluster with thousands of pipelines would re-resolve
-// all of them in the same second every four minutes - a self-inflicted thundering herd
+// all of them in the same second every interval - a self-inflicted thundering herd
 // against the API server. Hashing the identity spreads them over the window and keeps
 // each pipeline's phase stable across restarts, so the herd does not re-form after a
 // rollout. Identity rather than rand also keeps the interval from drifting between
 // reconciles: the requeue is re-armed every round, and client-go's delaying queue keeps
 // the EARLIEST deadline for an already-queued key, so frequent reconciles never starve a
 // pipeline of its poll.
-func secretRotationPollInterval(key types.NamespacedName) time.Duration {
+func secretRotationPollInterval(key types.NamespacedName, base time.Duration) time.Duration {
 	h := fnv.New32a()
 	_, _ = h.Write([]byte(key.Namespace))
 	// Separator: without it "ab"/"c" and "a"/"bc" hash identically, which would hand
@@ -124,12 +125,16 @@ func secretRotationPollInterval(key types.NamespacedName) time.Duration {
 	_, _ = h.Write([]byte(key.Name))
 	// Reduced in MILLISECONDS, not nanoseconds. Taking the hash modulo the spread
 	// expressed in nanoseconds reads correctly and is not: a uint32 tops out at
-	// ~4.29e9, which is under 4.3 SECONDS, so a modulo against 60e9 never wraps and the
-	// offset collapses to the raw hash - a 4.3-second window pretending to be a minute,
-	// and with it most of the herd this jitter exists to break up. Milliseconds are far
-	// finer than a poll interval needs and leave the reduction room to actually work.
-	return secretRotationPollBase +
-		time.Duration(h.Sum32()%uint32(secretRotationPollSpread/time.Millisecond))*time.Millisecond
+	// ~4.29e9, which is under 4.3 SECONDS, so with the default one-minute spread a
+	// modulo against 60e9 never wraps and the offset collapses to the raw hash - a
+	// 4.3-second window pretending to be a minute, and with it most of the herd this
+	// jitter exists to break up. Milliseconds are far finer than a poll interval needs
+	// and leave the reduction room to actually work.
+	spread := uint32(base / 4 / time.Millisecond)
+	if spread == 0 {
+		return base
+	}
+	return base + time.Duration(h.Sum32()%spread)*time.Millisecond
 }
 
 //+kubebuilder:rbac:groups=observability.kaasops.io,resources=vectorpipelines;clustervectorpipelines,verbs=get;list;watch;create;update;patch;delete
@@ -159,8 +164,9 @@ func (r *PipelineReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 // It only ever moves the wakeup EARLIER (a zero RequeueAfter means "no wakeup", so it
 // counts as infinitely far away). The short retries the body sets for its own reasons -
 // relatedSecretsResolveRetryDelay, ReconciliationInvalidPipelinesRetryDelay - are
-// therefore untouched: they are seconds, the poll is minutes, and polling is meant to
-// be a floor under them, never a replacement that would slow a recovery down.
+// therefore kept whenever they come sooner: polling is meant to be a floor under them,
+// never a replacement that would slow a recovery down. A shorter poll wins like any
+// earlier wakeup.
 //
 // A pipeline with no USED secret backend is left alone: nothing about it can change
 // behind the operator's back, so there is nothing to poll for. Declared-but-unreferenced
@@ -184,7 +190,11 @@ func (r *PipelineReconciler) armSecretRotationPoll(ctx context.Context, req ctrl
 		return result
 	}
 
-	poll := secretRotationPollInterval(types.NamespacedName{Namespace: p.GetNamespace(), Name: p.GetName()})
+	base := r.SecretRotationPollInterval
+	if base <= 0 {
+		base = DefaultSecretRotationPollInterval
+	}
+	poll := secretRotationPollInterval(types.NamespacedName{Namespace: p.GetNamespace(), Name: p.GetName()}, base)
 	if result.RequeueAfter == 0 || poll < result.RequeueAfter {
 		result.RequeueAfter = poll
 	}

@@ -93,6 +93,7 @@ func main() {
 	var enableConfigOptimization bool
 	var enableCheckpointMigration bool
 	var checkpointMergerImage string
+	var secretRotationPollInterval time.Duration
 
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0", "The address the metrics endpoint binds to. "+
 		"Use :8443 for HTTPS or :8080 for HTTP, or leave as 0 to disable the metrics service.")
@@ -110,6 +111,8 @@ func main() {
 	flag.BoolVar(&enableReconciliationInvalidPipelines, "enable-reconciliation-invalid-pipelines", false,
 		"Enable the reconciliation process for pipelines with invalid configurations")
 	flag.DurationVar(&reconciliationRetryDelay, "reconciliation-retry-delay", 30*time.Second, "Specify the delay before retrying the reconciliation process for pipelines")
+	flag.DurationVar(&secretRotationPollInterval, "secret-rotation-poll-interval", controller.DefaultSecretRotationPollInterval,
+		"With --watch-namespace or --watch-name, how often a pipeline re-reads the Secrets it references (10s to 24h); each pipeline adds up to a quarter of it to spread the reads")
 	flag.BoolVar(&enableConfigOptimization, "enable-config-optimization", false, "Collapse kubernetes_logs sources with identical settings into one source per group in generated agent configs. A Vector CR (whole agent) or an individual (Cluster)VectorPipeline (just its source) can opt out with the vector-operator.kaasops.io/config-optimization=disabled annotation")
 	flag.BoolVar(&enableCheckpointMigration, "enable-checkpoint-migration", false, "Migrate vector file checkpoints when the config optimization renames kubernetes_logs sources: the agent config secret name is bound to the optimization mode (switching it rolls the DaemonSet) and a checkpoint-merger init container consolidates checkpoints before vector starts")
 	flag.StringVar(&checkpointMergerImage, "checkpoint-merger-image", "", "Override the checkpoint-merger init container image (default kaasops/checkpoint-merger:<operator version>)")
@@ -122,6 +125,11 @@ func main() {
 
 	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&opts)))
 	setupLog.Info("build info", "version", buildinfo.Version)
+
+	if err := validateSecretRotationPollInterval(secretRotationPollInterval); err != nil {
+		setupLog.Error(err, "invalid flag")
+		os.Exit(1)
+	}
 
 	// if the enable-http2 flag is false (the default), http/2 should be disabled
 	// due to its vulnerabilities. More specifically, disabling http/2 will
@@ -274,7 +282,8 @@ func main() {
 		// to one namespace and/or to operator-managed objects - so pipelines that
 		// actually reference Secrets get a periodic re-check instead. See
 		// PollSecretRotation and secretRotationPollInterval.
-		PollSecretRotation: watchNamespace != "" || watchLabel != "",
+		PollSecretRotation:         watchNamespace != "" || watchLabel != "",
+		SecretRotationPollInterval: secretRotationPollInterval,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "VectorPipeline")
 		os.Exit(1)
@@ -329,6 +338,16 @@ func main() {
 		setupLog.Error(err, "problem running manager")
 		os.Exit(1)
 	}
+}
+
+// validateSecretRotationPollInterval rejects a poll base outside 10s to 24h. The 10s floor
+// keeps the poll from coming sooner than the operator's own retry of a Secret it cannot
+// read yet.
+func validateSecretRotationPollInterval(d time.Duration) error {
+	if d < 10*time.Second || d > 24*time.Hour {
+		return fmt.Errorf("--secret-rotation-poll-interval must be between 10s and 24h, got %s", d)
+	}
+	return nil
 }
 
 func setupCustomCache(mgrOptions *ctrl.Options, namespace string, watchLabel string, podMonitors bool) (*ctrl.Options, error) {

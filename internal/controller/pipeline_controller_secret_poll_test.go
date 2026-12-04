@@ -49,37 +49,48 @@ func TestSecretRotationPollInterval(t *testing.T) {
 	g := NewWithT(t)
 
 	key := types.NamespacedName{Namespace: "team-a", Name: "app"}
-	g.Expect(secretRotationPollInterval(key)).To(Equal(secretRotationPollInterval(key)),
-		"the interval must be a pure function of identity - a value that drifts between reconciles could be pushed out forever")
+	g.Expect(secretRotationPollInterval(key, DefaultSecretRotationPollInterval)).
+		To(Equal(secretRotationPollInterval(key, DefaultSecretRotationPollInterval)),
+			"the interval must be a pure function of identity - a value that drifts between reconciles could be pushed out forever")
+	// The default keeps the per-pipeline delays of v0.6.0, where the base was not configurable.
+	g.Expect(secretRotationPollInterval(key, DefaultSecretRotationPollInterval)).To(Equal(284897 * time.Millisecond))
+	g.Expect(secretRotationPollInterval(types.NamespacedName{Name: "app"}, DefaultSecretRotationPollInterval)).
+		To(Equal(278218 * time.Millisecond))
 
-	distinct := map[time.Duration]struct{}{}
-	lowest, highest := secretRotationPollBase+secretRotationPollSpread, secretRotationPollBase
-	for i := 0; i < 200; i++ {
-		d := secretRotationPollInterval(types.NamespacedName{Namespace: "team-a", Name: fmt.Sprintf("app-%d", i)})
-		g.Expect(d).To(BeNumerically(">=", secretRotationPollBase))
-		g.Expect(d).To(BeNumerically("<", secretRotationPollBase+secretRotationPollSpread))
-		distinct[d] = struct{}{}
-		if d < lowest {
-			lowest = d
+	for _, base := range []time.Duration{DefaultSecretRotationPollInterval, time.Minute} {
+		spread := base / 4
+		distinct := map[time.Duration]struct{}{}
+		lowest, highest := base+spread, base
+		for i := 0; i < 200; i++ {
+			d := secretRotationPollInterval(types.NamespacedName{Namespace: "team-a", Name: fmt.Sprintf("app-%d", i)}, base)
+			g.Expect(d).To(BeNumerically(">=", base))
+			g.Expect(d).To(BeNumerically("<", base+spread))
+			distinct[d] = struct{}{}
+			if d < lowest {
+				lowest = d
+			}
+			if d > highest {
+				highest = d
+			}
 		}
-		if d > highest {
-			highest = d
-		}
+		g.Expect(len(distinct)).To(BeNumerically(">", 50))
+
+		// Counting distinct values is not enough, and this assertion is here because that
+		// was learned the hard way: a reduction that degenerates (hashing modulo a spread
+		// expressed in nanoseconds never wraps a uint32) still yields 200 distinct values
+		// while confining every one of them to a ~4-second window - jitter that looks fine
+		// in a distinctness check and leaves the herd essentially intact. What has to hold
+		// is that the samples actually COVER the window.
+		g.Expect(highest-lowest).To(BeNumerically(">", spread/2),
+			"the sampled intervals must span a real share of the spread, not merely differ from one another")
 	}
-	g.Expect(len(distinct)).To(BeNumerically(">", 50))
 
-	// Counting distinct values is not enough, and this assertion is here because that
-	// was learned the hard way: a reduction that degenerates (hashing modulo a spread
-	// expressed in nanoseconds never wraps a uint32) still yields 200 distinct values
-	// while confining every one of them to a ~4-second window - jitter that looks fine
-	// in a distinctness check and leaves the herd essentially intact. What has to hold
-	// is that the samples actually COVER the window.
-	g.Expect(highest-lowest).To(BeNumerically(">", 30*time.Second),
-		"the sampled intervals must span a real share of the spread, not merely differ from one another")
+	// A base too short to spread over whole milliseconds is used as is.
+	g.Expect(secretRotationPollInterval(key, time.Millisecond)).To(Equal(time.Millisecond))
 
 	// The namespace/name separator: without it these two collapse onto one phase.
-	g.Expect(secretRotationPollInterval(types.NamespacedName{Namespace: "ab", Name: "c"})).
-		NotTo(Equal(secretRotationPollInterval(types.NamespacedName{Namespace: "a", Name: "bc"})))
+	g.Expect(secretRotationPollInterval(types.NamespacedName{Namespace: "ab", Name: "c"}, DefaultSecretRotationPollInterval)).
+		NotTo(Equal(secretRotationPollInterval(types.NamespacedName{Namespace: "a", Name: "bc"}, DefaultSecretRotationPollInterval)))
 }
 
 // This suite covers the scoped-mode rotation poll: when the Secret watch cannot be
@@ -139,7 +150,18 @@ var _ = Describe("PipelineReconciler scoped-mode rotation poll", func() {
 		req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(vp)}
 		result, err := newReconciler(true).Reconcile(context.Background(), req)
 		Expect(err).NotTo(HaveOccurred())
-		Expect(result.RequeueAfter).To(Equal(secretRotationPollInterval(req.NamespacedName)))
+		Expect(result.RequeueAfter).To(Equal(secretRotationPollInterval(req.NamespacedName, DefaultSecretRotationPollInterval)))
+
+		By("at the configured interval when one is set")
+		r := newReconciler(true)
+		r.SecretRotationPollInterval = time.Minute
+		result, err = r.Reconcile(context.Background(), req)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(result.RequeueAfter).To(Equal(secretRotationPollInterval(req.NamespacedName, time.Minute)))
+
+		By("ahead of a longer requeue from the body")
+		Expect(r.armSecretRotationPoll(ctx, req, ctrl.Result{RequeueAfter: time.Hour}).RequeueAfter).
+			To(Equal(secretRotationPollInterval(req.NamespacedName, time.Minute)))
 
 		By("and none at all when the operator is not running scoped")
 		result, err = newReconciler(false).Reconcile(context.Background(), req)
@@ -152,7 +174,7 @@ var _ = Describe("PipelineReconciler scoped-mode rotation poll", func() {
 	// direction: a body that set its own short retry (here the 10-second re-check for a
 	// Secret that does not exist yet) must keep it, because the poll is a floor under
 	// such retries, not a replacement that would stretch a 10-second recovery into
-	// minutes. Swapping the comparison survives every other spec in this file.
+	// minutes.
 	It("keeps the body's own shorter retry instead of stretching it to the poll interval", func() {
 		ns := "default"
 
@@ -177,7 +199,7 @@ var _ = Describe("PipelineReconciler scoped-mode rotation poll", func() {
 
 		Expect(result.RequeueAfter).To(Equal(relatedSecretsResolveRetryDelay),
 			"the unresolvable secret's own retry is seconds away and the poll is minutes away - the sooner wakeup has to win")
-		Expect(result.RequeueAfter).To(BeNumerically("<", secretRotationPollInterval(req.NamespacedName)))
+		Expect(result.RequeueAfter).To(BeNumerically("<", secretRotationPollInterval(req.NamespacedName, DefaultSecretRotationPollInterval)))
 	})
 
 	It("arms a poll for a ClusterVectorPipeline too", func() {
@@ -202,7 +224,7 @@ var _ = Describe("PipelineReconciler scoped-mode rotation poll", func() {
 		req := reconcile.Request{NamespacedName: types.NamespacedName{Name: cvp.Name}}
 		result, err := newReconciler(true).Reconcile(context.Background(), req)
 		Expect(err).NotTo(HaveOccurred())
-		Expect(result.RequeueAfter).To(Equal(secretRotationPollInterval(req.NamespacedName)))
+		Expect(result.RequeueAfter).To(Equal(secretRotationPollInterval(req.NamespacedName, DefaultSecretRotationPollInterval)))
 	})
 
 	It("leaves a pipeline with no used secret backend alone", func() {
@@ -296,7 +318,7 @@ var _ = Describe("PipelineReconciler scoped-mode rotation poll", func() {
 		result, err := reconciler.Reconcile(context.Background(), req)
 		Expect(err).NotTo(HaveOccurred())
 
-		Expect(result.RequeueAfter).To(Equal(secretRotationPollInterval(req.NamespacedName)),
+		Expect(result.RequeueAfter).To(Equal(secretRotationPollInterval(req.NamespacedName, DefaultSecretRotationPollInterval)),
 			"a converged pipeline is exactly the one nothing else will ever wake, so it is the one that most needs the next poll")
 		Expect(reconciler.VectorAgentEventCh).To(BeEmpty(), "nothing changed, so no workload may be asked to rebuild")
 
@@ -400,7 +422,7 @@ var _ = Describe("PipelineReconciler with a namespace-scoped cache", func() {
 
 		result, err := reconciler.Reconcile(context.Background(), req)
 		Expect(err).NotTo(HaveOccurred())
-		Expect(result.RequeueAfter).To(Equal(secretRotationPollInterval(req.NamespacedName)))
+		Expect(result.RequeueAfter).To(Equal(secretRotationPollInterval(req.NamespacedName, DefaultSecretRotationPollInterval)))
 
 		got := &v1alpha1.ClusterVectorPipeline{}
 		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cvp), got)).To(Succeed())

@@ -5,6 +5,8 @@
 The pipeline controller uses hash-based change detection that includes `Spec`, `Labels`, and `ServiceName` annotation.
 When external dependencies change (Secrets, ConfigMaps, Aggregator endpoints), the hash remains the same and configcheck does not run.
 
+Before v0.7.0, a config check that could not run, for example because the API server refused to create the check pod, also marked the pipeline invalid, and by default later reconciles skipped it as unchanged. Since v0.7.0 the operator retries such a check by itself, but a pipeline that got stuck this way before the upgrade may stay invalid. Set or change the annotation on such a pipeline once. The batch command for invalid pipelines below does this for VectorPipelines, and it picks pipelines invalid for a real reason too. For a ClusterVectorPipeline, use the single command below with a new value.
+
 ## Solution
 
 Annotate your VectorPipeline or ClusterVectorPipeline with `vector-operator.kaasops.io/force-configcheck` to trigger configcheck.
@@ -39,9 +41,9 @@ kubectl get vp -n production -o name | \
 
 # Batch: only invalid pipelines
 kubectl get vp -A -o json | \
-    jq -r '.items[] | select(.status.configCheckResult == false) | "-n \(.metadata.namespace) vp \(.metadata.name)"' | \
-    xargs -P10 -l kubectl annotate \
-    vector-operator.kaasops.io/force-configcheck="$(date +%s)" --overwrite
+    jq -r '.items[] | select(.status.configCheckResult == false) | "\(.metadata.namespace) \(.metadata.name)"' | \
+    xargs -r -P10 -n2 sh -c 'kubectl annotate -n "$0" vp "$1" \
+    vector-operator.kaasops.io/force-configcheck="$(date +%s)" --overwrite'
 ```
 
 ## How it works
@@ -49,8 +51,8 @@ kubectl get vp -A -o json | \
 1. User sets annotation with any value (timestamp, version, UUID)
 2. The annotation value is included in the pipeline hash calculation
 3. Changed value = changed hash = configcheck runs
-4. After configcheck, the new hash is saved in `status.LastAppliedPipelineHash`
-5. Same annotation value on next reconcile = same hash = no configcheck
+4. When configcheck passes or fails, the new hash is saved in `status.LastAppliedPipelineHash`. When it could not run (for example, because the API server refused to create the check pod), the hash is cleared and configcheck is retried with a growing delay
+5. Same annotation value on next reconcile = same hash = no configcheck, once the hash is saved
 
 ## Notes
 

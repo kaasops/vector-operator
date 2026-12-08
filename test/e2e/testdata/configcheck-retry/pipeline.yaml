@@ -1,0 +1,18 @@
+apiVersion: observability.kaasops.io/v1alpha1
+kind: VectorPipeline
+metadata:
+  name: cc-retry-pipeline
+  labels:
+    app: cc-retry-test
+spec:
+  sources:
+    in:
+      type: vector
+      address: "0.0.0.0:9000"
+  sinks:
+    out:
+      type: console
+      inputs:
+        - in
+      encoding:
+        codec: json

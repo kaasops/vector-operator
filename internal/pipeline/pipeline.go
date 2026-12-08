@@ -156,6 +156,66 @@ func SetFailedStatus(ctx context.Context, c client.Client, p Pipeline, reason st
 	return k8s.PatchStatus(ctx, p, base, c)
 }
 
+// SetCheckPassed records the pipeline controller's successful check. Its patch includes the
+// result, reason and both hashes regardless of base, since another write may have changed them
+// on the server. Workload controllers use SetSuccessStatus, which omits an unchanged spec hash
+// so it cannot restore one the pipeline controller cleared for a retry.
+func SetCheckPassed(ctx context.Context, c client.Client, p, base Pipeline) error {
+	p.SetConfigCheck(true)
+	p.SetReason(nil)
+	return patchChecked(ctx, c, p, base)
+}
+
+// SetCheckFailed records a failed check with the same status fields as [SetCheckPassed].
+func SetCheckFailed(ctx context.Context, c client.Client, p Pipeline, reason string, base Pipeline) error {
+	p.SetConfigCheck(false)
+	p.SetReason(&reason)
+	return patchChecked(ctx, c, p, base)
+}
+
+// SetUncheckedStatus fails p without recording its spec as checked, so the next reconcile
+// runs the check again instead of skipping an unchanged spec. It clears the hash an earlier
+// check recorded too: a Secret change alone leaves that hash matching the spec.
+func SetUncheckedStatus(ctx context.Context, c client.Client, p Pipeline, reason string, base Pipeline) error {
+	p.SetConfigCheck(false)
+	p.SetReason(&reason)
+	p.SetLastAppliedPipeline(nil)
+
+	return patchOutcome(ctx, c, p, base)
+}
+
+func patchChecked(ctx context.Context, c client.Client, p, base Pipeline) error {
+	hash, err := GetPipelineHash(p)
+	if err != nil {
+		return err
+	}
+	p.SetLastAppliedPipeline(hash)
+	return patchOutcome(ctx, c, p, base)
+}
+
+// patchOutcome includes the result, reason and both hashes in the merge patch even if they
+// match the original read, since another status write may have changed them on the server.
+func patchOutcome(ctx context.Context, c client.Client, p, base Pipeline) error {
+	base.SetConfigCheck(!*p.GetConfigCheckResult())
+	if p.GetReason() == nil {
+		base.SetReason(ptr.To(""))
+	} else {
+		base.SetReason(nil)
+	}
+	if p.GetLastAppliedPipeline() == nil {
+		base.SetLastAppliedPipeline(ptr.To[int64](0))
+	} else {
+		base.SetLastAppliedPipeline(nil)
+	}
+	if p.GetRelatedSecretsHash() == nil {
+		base.SetRelatedSecretsHash(ptr.To[int64](0))
+	} else {
+		base.SetRelatedSecretsHash(nil)
+	}
+
+	return k8s.PatchStatus(ctx, p, base, c)
+}
+
 func GetVectorPipelines(ctx context.Context, client client.Client) ([]v1alpha1.VectorPipeline, error) {
 	vps := v1alpha1.VectorPipelineList{}
 	if err := client.List(ctx, &vps); err != nil {

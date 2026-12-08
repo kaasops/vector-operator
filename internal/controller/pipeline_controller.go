@@ -22,14 +22,17 @@ import (
 	"fmt"
 	"hash/fnv"
 	"reflect"
+	"sync"
 	"time"
 
-	"golang.org/x/sync/errgroup"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/resourceversion"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/util/workqueue"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/event"
@@ -85,6 +88,15 @@ type PipelineReconciler struct {
 	// SecretRotationPollInterval is the base of that re-check (--secret-rotation-poll-interval,
 	// 10s to 24h); zero or less means DefaultSecretRotationPollInterval.
 	SecretRotationPollInterval time.Duration
+
+	// readUncached makes the next reconcile after an error or retry read through APIReader.
+	// The cache may already show the failed attempt but still lack a newer spec from the server.
+	// A periodic Secret rotation poll is not a retry and does not set the marker.
+	readUncached sync.Map
+
+	// seenVersion holds the newest resourceVersion we read or wrote per pipeline.
+	// Reconciling an older cached spec could overwrite the newer spec's verdict.
+	seenVersion sync.Map
 }
 
 var (
@@ -152,6 +164,9 @@ func secretRotationPollInterval(key types.NamespacedName, base time.Duration) ti
 // backoff and ignores RequeueAfter entirely.
 func (r *PipelineReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	result, err := r.reconcile(ctx, req)
+	if err != nil || result.RequeueAfter > 0 {
+		r.readUncached.Store(req.NamespacedName, struct{}{})
+	}
 	if err != nil {
 		return result, err
 	}
@@ -176,7 +191,7 @@ func (r *PipelineReconciler) armSecretRotationPoll(ctx context.Context, req ctrl
 		return result
 	}
 
-	p, err := r.getPipeline(ctx, req)
+	p, err := getPipeline(ctx, r.Client, req)
 	if err != nil || p == nil {
 		// Deleted, or unreadable this round. Nothing to poll for, and nothing worth
 		// failing the round over - the body already returned its own verdict.
@@ -201,11 +216,24 @@ func (r *PipelineReconciler) armSecretRotationPoll(ctx context.Context, req ctrl
 	return result
 }
 
+func (r *PipelineReconciler) readPipeline(ctx context.Context, req ctrl.Request) (pipeline.Pipeline, error) {
+	if _, retry := r.readUncached.LoadAndDelete(req.NamespacedName); retry && r.APIReader != nil {
+		return getPipeline(ctx, r.APIReader, req)
+	}
+	p, err := getPipeline(ctx, r.Client, req)
+	if seen, ok := r.seenVersion.Load(req.NamespacedName); ok && p != nil && r.APIReader != nil {
+		if cmp, cmpErr := resourceversion.CompareResourceVersion(p.GetResourceVersion(), seen.(string)); cmpErr == nil && cmp < 0 {
+			return getPipeline(ctx, r.APIReader, req)
+		}
+	}
+	return p, err
+}
+
 func (r *PipelineReconciler) reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	log := log.FromContext(ctx).WithValues("Pipeline", req.Name)
 
 	log.Info("start Reconcile Pipeline")
-	pipelineCR, err := r.getPipeline(ctx, req)
+	pipelineCR, err := r.readPipeline(ctx, req)
 	if err != nil {
 		log.Error(err, "Failed to get Pipeline")
 		return ctrl.Result{}, err
@@ -216,14 +244,19 @@ func (r *PipelineReconciler) reconcile(ctx context.Context, req ctrl.Request) (c
 	// pipeline's secrets, and rotations would stop requeuing it until some unrelated
 	// reconcile happened by.
 	if pipelineCR == nil {
+		r.seenVersion.Delete(req.NamespacedName)
 		if r.SecretIndex != nil {
 			r.SecretIndex.Set(req.NamespacedName, nil)
 		}
+	} else {
+		defer func() {
+			r.seenVersion.Store(req.NamespacedName, pipelineCR.GetResourceVersion())
+		}()
 	}
 
 	// basePipeline is the pipeline as it was read at the start of this reconcile: every
 	// status write of the round patches against it, so the patch carries whatever the
-	// round touched since (see pipeline.SetSuccessStatus). Taken here rather than after
+	// round touched since (see pipeline.SetCheckPassed). Taken here rather than after
 	// the workload lookup below, because the secret resolution that follows can already
 	// fail the pipeline and needs the same base.
 	var basePipeline pipeline.Pipeline
@@ -250,13 +283,13 @@ func (r *PipelineReconciler) reconcile(ctx context.Context, req ctrl.Request) (c
 			}
 			if err != nil {
 				log.Error(err, "Failed to resolve pipeline secrets")
-				// Clear the stored hash before writing the failure: SetFailedStatus
+				// Clear the stored hash before writing the failure: SetCheckFailed
 				// below writes LastAppliedPipelineHash for the *current* (unchanged)
 				// spec, so without this a later recovery reconcile could see
 				// notChanged==true with a stale RelatedSecretsHash still matching and
 				// skip itself via the "Pipeline has no changes" branch below forever.
 				pipelineCR.SetRelatedSecretsHash(nil)
-				if err := pipeline.SetFailedStatus(ctx, r.Client, pipelineCR, err.Error(), basePipeline); err != nil {
+				if err := pipeline.SetCheckFailed(ctx, r.Client, pipelineCR, err.Error(), basePipeline); err != nil {
 					return ctrl.Result{}, err
 				}
 				var shapeErr *invalidSecretShapeError
@@ -276,17 +309,17 @@ func (r *PipelineReconciler) reconcile(ctx context.Context, req ctrl.Request) (c
 	vectorAgents, err := listVectorAgents(ctx, r.Client)
 	if err != nil {
 		log.Error(err, "Failed to get vector agents")
-		return ctrl.Result{}, nil
+		return ctrl.Result{}, err
 	}
 	vectorAggregators, err := listVectorAggregators(ctx, r.Client)
 	if err != nil {
 		log.Error(err, "Failed to get vector aggregators")
-		return ctrl.Result{}, nil
+		return ctrl.Result{}, err
 	}
 	clusterVectorAggregators, err := listClusterVectorAggregators(ctx, r.Client)
 	if err != nil {
 		log.Error(err, "Failed to get cluster vector aggregators")
-		return ctrl.Result{}, nil
+		return ctrl.Result{}, err
 	}
 
 	if len(vectorAgents) == 0 && len(vectorAggregators) == 0 && len(clusterVectorAggregators) == 0 {
@@ -323,7 +356,7 @@ func (r *PipelineReconciler) reconcile(ctx context.Context, req ctrl.Request) (c
 
 	p := &config.PipelineConfig{}
 	if err := config.UnmarshalJson(pipelineCR.GetSpec(), p); err != nil {
-		if err := pipeline.SetFailedStatus(ctx, r.Client, pipelineCR, fmt.Sprintf("Failed to unmarshal vector pipeline %s", err.Error()), basePipeline); err != nil {
+		if err := pipeline.SetCheckFailed(ctx, r.Client, pipelineCR, fmt.Sprintf("Failed to unmarshal vector pipeline %s", err.Error()), basePipeline); err != nil {
 			return ctrl.Result{}, fmt.Errorf("failed to set pipeline status %s: %w", pipelineCR.GetName(), err)
 		}
 		return ctrl.Result{}, nil
@@ -331,7 +364,7 @@ func (r *PipelineReconciler) reconcile(ctx context.Context, req ctrl.Request) (c
 
 	pipelineVectorRole, err := p.VectorRole(pipelineCR.GetSpec().Role)
 	if err != nil {
-		if err := pipeline.SetFailedStatus(ctx, r.Client, pipelineCR, err.Error(), basePipeline); err != nil {
+		if err := pipeline.SetCheckFailed(ctx, r.Client, pipelineCR, err.Error(), basePipeline); err != nil {
 			log.Error(err, "Failed to set pipeline status")
 			return ctrl.Result{}, err
 		}
@@ -343,7 +376,7 @@ func (r *PipelineReconciler) reconcile(ctx context.Context, req ctrl.Request) (c
 	if pipelineCR.GetLabels() != nil {
 		pipelineLabels = pipelineCR.GetLabels()
 	}
-	eg := errgroup.Group{}
+	eg := checkGroup{}
 
 	if *pipelineVectorRole == v1alpha1.VectorPipelineRoleAgent {
 
@@ -373,6 +406,10 @@ func (r *PipelineReconciler) reconcile(ctx context.Context, req ctrl.Request) (c
 				vaCtrl.Config = cfg
 				vaCtrl.ByteConfig = byteConfig
 
+				if vaCtrl.Vector.Spec.Agent.ConfigCheck.Disabled {
+					return nil
+				}
+
 				configCheck := configcheck.New(
 					vaCtrl.ByteConfig,
 					vaCtrl.Client,
@@ -392,7 +429,7 @@ func (r *PipelineReconciler) reconcile(ctx context.Context, req ctrl.Request) (c
 				if reason != "" {
 					return fmt.Errorf("agent %s/%s config check failed: %s", vector.Namespace, vector.Name, reason)
 				}
-				return err
+				return checkNotRun(err)
 			})
 		}
 
@@ -436,6 +473,10 @@ func (r *PipelineReconciler) reconcile(ctx context.Context, req ctrl.Request) (c
 					vaCtrl.ConfigBytes = byteConfig
 					vaCtrl.Config = cfg
 
+					if vaCtrl.Spec.ConfigCheck.Disabled {
+						return nil
+					}
+
 					configCheck := configcheck.New(
 						vaCtrl.ConfigBytes,
 						vaCtrl.Client,
@@ -455,7 +496,7 @@ func (r *PipelineReconciler) reconcile(ctx context.Context, req ctrl.Request) (c
 					if reason != "" {
 						return fmt.Errorf("aggregator %s/%s config check failed: %s", vector.Namespace, vector.Name, reason)
 					}
-					return err
+					return checkNotRun(err)
 				})
 			}
 
@@ -494,6 +535,10 @@ func (r *PipelineReconciler) reconcile(ctx context.Context, req ctrl.Request) (c
 					vaCtrl.ConfigBytes = byteConfig
 					vaCtrl.Config = cfg
 
+					if vaCtrl.Spec.ConfigCheck.Disabled {
+						return nil
+					}
+
 					configCheck := configcheck.New(
 						vaCtrl.ConfigBytes,
 						vaCtrl.Client,
@@ -513,7 +558,7 @@ func (r *PipelineReconciler) reconcile(ctx context.Context, req ctrl.Request) (c
 					if reason != "" {
 						return fmt.Errorf("cluster aggregator %s/%s config check failed: %s", vector.Namespace, vector.Name, reason)
 					}
-					return err
+					return checkNotRun(err)
 				})
 			}
 		}
@@ -521,6 +566,14 @@ func (r *PipelineReconciler) reconcile(ctx context.Context, req ctrl.Request) (c
 	}
 
 	if err = eg.Wait(); err != nil {
+		if errors.Is(err, errCheckNotRun) {
+			// Not a verdict: keep the spec out of the config without recording it as
+			// checked, and let controller-runtime retry with backoff (it logs the error).
+			if err := pipeline.SetUncheckedStatus(ctx, r.Client, pipelineCR, err.Error(), basePipeline); err != nil {
+				return ctrl.Result{}, err
+			}
+			return ctrl.Result{}, err
+		}
 		log.Error(err, "Configcheck error")
 		var secretErr *config.SecretResolveError
 		if errors.As(err, &secretErr) {
@@ -530,14 +583,14 @@ func (r *PipelineReconciler) reconcile(ctx context.Context, req ctrl.Request) (c
 			// RelatedSecretsHash on pipelineCR (set unconditionally before this
 			// eg.Go/eg.Wait block runs). A transient GET failure here, on
 			// Build*Config's own later read of that same secret, must not let
-			// SetFailedStatus below persist that stale successful hash - otherwise a
+			// SetCheckFailed below persist that stale successful hash - otherwise a
 			// future reconcile with the exact same (unchanged) secret data resolves to
 			// the same hash, matches it, and the pipeline is skipped forever via
 			// "Pipeline has no changes", with nothing left to wake it since the
 			// secret's data never actually changed.
 			pipelineCR.SetRelatedSecretsHash(nil)
 		}
-		if err := pipeline.SetFailedStatus(ctx, r.Client, pipelineCR, err.Error(), basePipeline); err != nil {
+		if err := pipeline.SetCheckFailed(ctx, r.Client, pipelineCR, err.Error(), basePipeline); err != nil {
 			return ctrl.Result{}, err
 		}
 		if secretErr != nil {
@@ -552,7 +605,7 @@ func (r *PipelineReconciler) reconcile(ctx context.Context, req ctrl.Request) (c
 		return ctrl.Result{}, nil
 	}
 
-	if err = pipeline.SetSuccessStatus(ctx, r.Client, pipelineCR, basePipeline); err != nil {
+	if err = pipeline.SetCheckPassed(ctx, r.Client, pipelineCR, basePipeline); err != nil {
 		return ctrl.Result{}, err
 	}
 
@@ -570,29 +623,91 @@ func (r *PipelineReconciler) reconcile(ctx context.Context, req ctrl.Request) (c
 	return ctrl.Result{}, nil
 }
 
-func (r *PipelineReconciler) getPipeline(ctx context.Context, req ctrl.Request) (pipeline pipeline.Pipeline, err error) {
+// errCheckNotRun marks a config check that ended without a verdict on the config: an API
+// call failed, the pod disappeared, the watch broke. It says nothing about the spec.
+var errCheckNotRun = errors.New("config check did not complete")
+
+// checkNotRun marks an error of configCheck.Run with errCheckNotRun, unless it is a verdict
+// or the timeout waiting for the check pod. The timeout is kept like a verdict, as before:
+// a pod that cannot pull its image ends in it, and each retry would hold a reconcile worker
+// for the whole ConfigCheckTimeout.
+func checkNotRun(err error) error {
+	if err == nil ||
+		errors.Is(err, configcheck.ErrValidation) ||
+		errors.Is(err, configcheck.ErrConfigcheckTimeout) {
+		return err
+	}
+	return fmt.Errorf("%w: %w", errCheckNotRun, err)
+}
+
+// checkGroup runs the checks against each selecting workload, like errgroup.Group, but
+// does not let a check that could not run hide another workload's error: a verdict on
+// the spec stands whatever the other checks did, and retrying cannot change it.
+type checkGroup struct {
+	wg  sync.WaitGroup
+	mu  sync.Mutex
+	err error
+}
+
+func (g *checkGroup) Go(f func() error) {
+	g.wg.Go(func() {
+		err := f()
+		if err == nil {
+			return
+		}
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		if g.err == nil || (errors.Is(g.err, errCheckNotRun) && !errors.Is(err, errCheckNotRun)) {
+			g.err = err
+		}
+	})
+}
+
+func (g *checkGroup) Wait() error {
+	g.wg.Wait()
+	return g.err
+}
+
+func getPipeline(ctx context.Context, reader client.Reader, req ctrl.Request) (pipeline pipeline.Pipeline, err error) {
 	if req.Namespace != "" {
 		vp := &v1alpha1.VectorPipeline{}
-		err := r.Get(ctx, req.NamespacedName, vp)
+		err := reader.Get(ctx, req.NamespacedName, vp)
 		if err != nil {
 			return nil, client.IgnoreNotFound(err)
 		}
 		return vp, nil
 	}
 	cvp := &v1alpha1.ClusterVectorPipeline{}
-	err = r.Get(ctx, req.NamespacedName, cvp)
+	err = reader.Get(ctx, req.NamespacedName, cvp)
 	if err != nil {
 		return nil, client.IgnoreNotFound(err)
 	}
 	return cvp, nil
 }
 
+func pipelineControllerOptions() controller.Options {
+	return controller.Options{
+		MaxConcurrentReconciles: 20,
+		// A config check that could not run is retried by returning its error. The default
+		// limiter only backs off each pipeline on its own; this one also spaces out the early
+		// retries of pipelines that fail together, say on an overloaded API server: beyond a
+		// burst of 100, they come back at 10 per second.
+		RateLimiter: workqueue.DefaultTypedControllerRateLimiter[reconcile.Request](),
+	}
+}
+
 // SetupWithManager sets up the controller with the Manager.
 func (r *PipelineReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&v1alpha1.VectorPipeline{}).
-		WithOptions(controller.Options{MaxConcurrentReconciles: 20}).
+		WithOptions(pipelineControllerOptions()).
 		Watches(&v1alpha1.ClusterVectorPipeline{}, &handler.EnqueueRequestForObject{}).
+		// A pipeline reconciled while no workload exists returns before it gets a status, and
+		// workloads select only checked pipelines and skip unchecked role changes, so the
+		// first workload of each kind picks up the pipelines whose spec was never checked.
+		Watches(&v1alpha1.Vector{}, handler.EnqueueRequestsFromMapFunc(r.mapWorkloadToUncheckedPipelines), builder.WithPredicates(workloadCreated)).
+		Watches(&v1alpha1.VectorAggregator{}, handler.EnqueueRequestsFromMapFunc(r.mapWorkloadToUncheckedPipelines), builder.WithPredicates(workloadCreated)).
+		Watches(&v1alpha1.ClusterVectorAggregator{}, handler.EnqueueRequestsFromMapFunc(r.mapWorkloadToUncheckedPipelines), builder.WithPredicates(workloadCreated)).
 		WithEventFilter(specAndAnnotationsPredicate).
 		// Watch on Secrets, reusing the manager's cache: the workload reconcilers already
 		// run Owns(&corev1.Secret{}), a full structural informer, so this adds no second
@@ -602,8 +717,8 @@ func (r *PipelineReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		//
 		// Wired through WatchesRawSource rather than Watches because WithEventFilter above
 		// applies specAndAnnotationsPredicate to every watch on this builder (ANDed with
-		// any per-watch predicate), and that predicate fires only on a generation or
-		// annotations change. Secrets have no status subresource, so the API server never
+		// any per-watch predicate), and that predicate fires only on a generation, labels
+		// or annotations change. Secrets have no status subresource, so the API server never
 		// bumps metadata.generation on a data-only update - it would silently swallow every
 		// rotation. ResourceVersionChangedPredicate is the correct signal here.
 		WatchesRawSource(source.Kind[client.Object](
@@ -618,6 +733,50 @@ func (r *PipelineReconciler) SetupWithManager(mgr ctrl.Manager) error {
 // mapSecretToPipelines resolves a changed Secret to the pipelines that declared it via
 // spec.secret, so a Secret rotation gets requeued as a normal pipeline reconcile.
 // Returns nil for secrets no pipeline references, which is the overwhelming common case.
+// workloadCreated passes only a workload created while the operator runs: on start the
+// pipelines get their own first reconcile, so the initial list needs no mapping.
+var workloadCreated = predicate.Funcs{
+	CreateFunc:  func(e event.CreateEvent) bool { return !e.IsInInitialList },
+	UpdateFunc:  func(event.UpdateEvent) bool { return false },
+	DeleteFunc:  func(event.DeleteEvent) bool { return false },
+	GenericFunc: func(event.GenericEvent) bool { return false },
+}
+
+// mapWorkloadToUncheckedPipelines returns the pipelines that have no config check result
+// yet or whose spec changed since the last check.
+func (r *PipelineReconciler) mapWorkloadToUncheckedPipelines(ctx context.Context, _ client.Object) []reconcile.Request {
+	var requests []reconcile.Request
+	add := func(p pipeline.Pipeline) {
+		if p.IsDeleted() {
+			return
+		}
+		if p.GetConfigCheckResult() != nil {
+			unchanged, err := pipeline.IsPipelineChanged(p)
+			if err != nil || unchanged {
+				return
+			}
+		}
+		requests = append(requests, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(p)})
+	}
+	vps, err := pipeline.GetVectorPipelines(ctx, r.Client)
+	if err != nil {
+		log.FromContext(ctx).Error(err, "Failed to list vector pipelines")
+		return nil
+	}
+	for i := range vps {
+		add(&vps[i])
+	}
+	cvps, err := pipeline.GetClusterVectorPipelines(ctx, r.Client)
+	if err != nil {
+		log.FromContext(ctx).Error(err, "Failed to list cluster vector pipelines")
+		return nil
+	}
+	for i := range cvps {
+		add(&cvps[i])
+	}
+	return requests
+}
+
 func (r *PipelineReconciler) mapSecretToPipelines(_ context.Context, obj client.Object) []reconcile.Request {
 	if r.SecretIndex == nil {
 		return nil
@@ -642,6 +801,12 @@ var specAndAnnotationsPredicate = predicate.Funcs{
 		}
 
 		if !reflect.DeepEqual(e.ObjectOld.GetAnnotations(), e.ObjectNew.GetAnnotations()) {
+			return true
+		}
+
+		// Labels pick the agents and aggregators a pipeline goes to, but a label-only
+		// edit does not bump the generation.
+		if !reflect.DeepEqual(e.ObjectOld.GetLabels(), e.ObjectNew.GetLabels()) {
 			return true
 		}
 

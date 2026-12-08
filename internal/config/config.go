@@ -17,6 +17,7 @@ limitations under the License.
 package config
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -97,7 +98,27 @@ func UnmarshalJson(spec vectorv1alpha1.VectorPipelineSpec, p *PipelineConfig) er
 	if err := mapstructure.Decode(pipeline_.Sinks, &p.Sinks); err != nil {
 		return err
 	}
+	// A component given as null decodes to a nil pointer.
+	for _, c := range []struct {
+		kind  string
+		names []string
+	}{{"source", nilKeys(p.Sources)}, {"transform", nilKeys(p.Transforms)}, {"sink", nilKeys(p.Sinks)}} {
+		if len(c.names) > 0 {
+			return fmt.Errorf("%s %s is empty", c.kind, c.names[0])
+		}
+	}
 	return nil
+}
+
+// nilKeys returns the sorted keys whose value is nil.
+func nilKeys[T any](m map[string]*T) []string {
+	var keys []string
+	for _, k := range slices.Sorted(maps.Keys(m)) {
+		if m[k] == nil {
+			keys = append(keys, k)
+		}
+	}
+	return keys
 }
 
 func isExporterSinkExists(sinks map[string]*Sink) bool {
@@ -127,12 +148,13 @@ func (c *PipelineConfig) VectorRole(pinned *vectorv1alpha1.VectorPipelineRole) (
 	if len(c.Sources) == 0 {
 		return nil, fmt.Errorf("sources list is empty")
 	}
+	// Sorted, so a pipeline with several bad sources reports the same one on every reconcile.
+	names := slices.Sorted(maps.Keys(c.Sources))
 	if pinned != nil {
-		// Sorted, so a pipeline with several bad sources reports the same one on every reconcile.
-		for _, name := range slices.Sorted(maps.Keys(c.Sources)) {
+		for _, name := range names {
 			s := c.Sources[name]
 			if !isAgent(s.Type) && !isAggregator(s.Type) {
-				return nil, fmt.Errorf("unsupported source type: %s", s.Type)
+				return nil, fmt.Errorf("source %s has unsupported type %s", name, s.Type)
 			}
 			if !runsInRole(s.Type, *pinned) {
 				return nil, fmt.Errorf("source %s has type %s, which does not run in the %s role", name, s.Type, *pinned)
@@ -142,7 +164,8 @@ func (c *PipelineConfig) VectorRole(pinned *vectorv1alpha1.VectorPipelineRole) (
 	}
 	agentCount := 0
 	aggregatorCount := 0
-	for _, s := range c.Sources {
+	for _, name := range names {
+		s := c.Sources[name]
 		switch {
 		case isAgent(s.Type):
 			agentCount++
@@ -150,7 +173,7 @@ func (c *PipelineConfig) VectorRole(pinned *vectorv1alpha1.VectorPipelineRole) (
 		case isAggregator(s.Type):
 			aggregatorCount++
 		default:
-			return nil, fmt.Errorf("unsupported source type: %s", s.Type)
+			return nil, fmt.Errorf("source %s has unsupported type %s", name, s.Type)
 		}
 	}
 	switch {
@@ -164,15 +187,41 @@ func (c *PipelineConfig) VectorRole(pinned *vectorv1alpha1.VectorPipelineRole) (
 	return nil, fmt.Errorf("unknown vector role")
 }
 
+// PipelineRole derives the role of a pipeline spec as UnmarshalJson and VectorRole do, but
+// decodes only the sources, which is all the role depends on.
+func PipelineRole(spec vectorv1alpha1.VectorPipelineSpec) (*vectorv1alpha1.VectorPipelineRole, error) {
+	var sources map[string]interface{}
+	if spec.Sources != nil && len(spec.Sources.Raw) > 0 {
+		if err := json.Unmarshal(spec.Sources.Raw, &sources); err != nil {
+			return nil, err
+		}
+	}
+	p := &PipelineConfig{}
+	if err := mapstructure.Decode(sources, &p.Sources); err != nil {
+		return nil, err
+	}
+	if names := nilKeys(p.Sources); len(names) > 0 {
+		return nil, fmt.Errorf("source %s is empty", names[0])
+	}
+	return p.VectorRole(spec.Role)
+}
+
 type SPGroup struct {
 	PipelineName string
 	Namespace    string
 	ServiceName  string
 }
 
+// Sorted because map order changes, and a reordered Service or ConfigMap requeues the aggregator.
+func (c *VectorConfig) sortedServicePorts() []*ServicePort {
+	return slices.SortedFunc(maps.Values(c.internal.servicePort), func(a, b *ServicePort) int {
+		return cmp.Or(cmp.Compare(a.Port, b.Port), cmp.Compare(a.Protocol, b.Protocol))
+	})
+}
+
 func (c *VectorConfig) GetSourcesServicePorts() map[SPGroup][]*ServicePort {
 	m := make(map[SPGroup][]*ServicePort)
-	for _, s := range c.internal.servicePort {
+	for _, s := range c.sortedServicePorts() {
 		spg := SPGroup{
 			PipelineName: s.PipelineName,
 			Namespace:    s.Namespace,
@@ -185,7 +234,7 @@ func (c *VectorConfig) GetSourcesServicePorts() map[SPGroup][]*ServicePort {
 
 func (c *VectorConfig) GetEventCollectorConfig(namespace string) *evcollector.Config {
 	items := make([]*evcollector.ReceiverParams, 0)
-	for _, s := range c.internal.servicePort {
+	for _, s := range c.sortedServicePorts() {
 		if s.IsKubernetesEvents {
 			items = append(items, &evcollector.ReceiverParams{
 				ServiceNamespace: namespace,

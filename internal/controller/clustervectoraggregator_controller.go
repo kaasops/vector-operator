@@ -41,7 +41,6 @@ import (
 	"github.com/kaasops/vector-operator/internal/config"
 	"github.com/kaasops/vector-operator/internal/config/configcheck"
 	"github.com/kaasops/vector-operator/internal/pipeline"
-	"github.com/kaasops/vector-operator/internal/utils/hash"
 	"github.com/kaasops/vector-operator/internal/utils/k8s"
 	"github.com/kaasops/vector-operator/internal/vector/aggregator"
 
@@ -187,7 +186,10 @@ func (r *ClusterVectorAggregatorReconciler) createOrUpdateVectorAggregator(ctx c
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	cfgHash := int64(hash.Get(byteCfg))
+	cfgHash, err := configcheck.Hash(byteCfg, &vaCtrl.Spec.VectorCommon)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
 
 	// configUnchanged tells us whether the config about to be (re-)written is
 	// byte-identical to the one ALREADY ACTUALLY PUBLISHED on the cluster - see the
@@ -267,7 +269,7 @@ func (r *ClusterVectorAggregatorReconciler) createOrUpdateVectorAggregator(ctx c
 
 	// See vector_controller.go's identical return for why a pending grace period must
 	// be requeued explicitly.
-	return ctrl.Result{RequeueAfter: requeueAfter}, nil
+	return ctrl.Result{RequeueAfter: withSkippedServiceRetry(requeueAfter, vaCtrl.HasSkippedServices())}, nil
 }
 
 // SetupWithManager sets up the controller with the Manager.

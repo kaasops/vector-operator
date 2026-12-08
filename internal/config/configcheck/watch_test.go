@@ -136,6 +136,51 @@ func TestGetCheckResultErrsOnClosedWatchChannel(t *testing.T) {
 	if r.err == nil {
 		t.Fatalf("want error on closed watch, got success (reason=%q)", r.reason)
 	}
+	if errors.Is(r.err, ErrConfigcheckTimeout) {
+		t.Fatalf("a watch lost before the deadline is not a timeout, got %v", r.err)
+	}
+}
+
+// At the deadline the watch request runs out of time together with the timer, and the
+// stream closes. Both cases of the select are then ready and Go picks one at random, so
+// the outcome must not depend on which: the check ran out of time either way.
+func TestGetCheckResultTimesOutWhenTheWatchClosesAtTheDeadline(t *testing.T) {
+	for i := 0; i < 100; i++ {
+		cs := k8sfake.NewSimpleClientset()
+		fw := watch.NewRaceFreeFake()
+		fw.Stop()
+		cs.PrependWatchReactor("pods", k8stesting.DefaultWatchReactor(fw, nil))
+
+		cc := &ConfigCheck{ClientSet: cs, Namespace: "ns"}
+		pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "configcheck-x"}}
+
+		_, err := cc.getCheckResult(context.Background(), pod, time.Now().Add(-time.Second))
+		if !errors.Is(err, ErrConfigcheckTimeout) {
+			t.Fatalf("attempt %d: want ErrConfigcheckTimeout, got %v", i, err)
+		}
+	}
+}
+
+// A caller that runs out of time first gives up on the check, and the watch closes with
+// its context. That says nothing about the config, so it must not read as the check
+// running out of time, whichever case of the select Go picks.
+func TestGetCheckResultDoesNotTimeOutWhenTheCallerRunsOutOfTime(t *testing.T) {
+	for i := 0; i < 100; i++ {
+		cs := k8sfake.NewSimpleClientset()
+		fw := watch.NewRaceFreeFake()
+		fw.Stop()
+		cs.PrependWatchReactor("pods", k8stesting.DefaultWatchReactor(fw, nil))
+
+		cc := &ConfigCheck{ClientSet: cs, Namespace: "ns"}
+		pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "configcheck-x"}}
+
+		ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+		_, err := cc.getCheckResult(ctx, pod, time.Now().Add(time.Hour))
+		cancel()
+		if err == nil || errors.Is(err, ErrConfigcheckTimeout) {
+			t.Fatalf("attempt %d: want an error other than ErrConfigcheckTimeout, got %v", i, err)
+		}
+	}
 }
 
 // ConfigCheckTimeout must bound the whole check, not the gap between pod events.

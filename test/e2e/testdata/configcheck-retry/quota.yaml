@@ -1,0 +1,8 @@
+# Admits no new pods in the namespace, the config check pod included.
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: cc-retry-no-pods
+spec:
+  hard:
+    pods: "0"

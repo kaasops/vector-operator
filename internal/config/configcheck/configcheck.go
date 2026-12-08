@@ -188,7 +188,9 @@ func (cc *ConfigCheck) Run(ctx context.Context) (reason string, err error) {
 			return
 		}
 		if err == nil {
-			err = cleanupErr
+			// The check passed, and what it left behind says nothing about the config:
+			// report it and leave it to SweepOrphans.
+			log.Error(cleanupErr, "Failed to remove the config check's temporary Secrets")
 			return
 		}
 		err = errors.Join(err, cleanupErr)
@@ -325,6 +327,13 @@ func (cc *ConfigCheck) getCheckResult(ctx context.Context, pod *corev1.Pod, dead
 		select {
 		case e, open := <-watcher.ResultChan():
 			if !open {
+				// The watch request shares the deadline with the timer, so at the
+				// deadline the stream closes too, and select may pick either case.
+				// watchCtx also ends with an earlier deadline of the caller's ctx, and
+				// that is the caller giving up, not the check running out of time.
+				if ctx.Err() == nil && errors.Is(watchCtx.Err(), context.DeadlineExceeded) {
+					return "", ErrConfigcheckTimeout
+				}
 				// We lost sight of the pod; reporting success here would let an
 				// unvalidated config through.
 				return "", fmt.Errorf("configcheck: watch for pod %s closed before a result", pod.Name)

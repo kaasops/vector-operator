@@ -29,8 +29,12 @@ import (
 
 	monitorv1 "github.com/prometheus-operator/prometheus-operator/pkg/apis/monitoring/v1"
 	appsv1 "k8s.io/api/apps/v1"
+	autoscalingv2 "k8s.io/api/autoscaling/v2"
 	corev1 "k8s.io/api/core/v1"
+	policyv1 "k8s.io/api/policy/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/selection"
 	"k8s.io/client-go/discovery"
 	"k8s.io/client-go/kubernetes"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
@@ -90,6 +94,7 @@ func main() {
 	var enableConfigOptimization bool
 	var enableCheckpointMigration bool
 	var checkpointMergerImage string
+	var secretRotationPollInterval time.Duration
 
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0", "The address the metrics endpoint binds to. "+
 		"Use :8443 for HTTPS or :8080 for HTTP, or leave as 0 to disable the metrics service.")
@@ -104,11 +109,13 @@ func main() {
 	flag.BoolVar(&enableHTTP2, "enable-http2", false,
 		"If set, HTTP/2 will be enabled for the metrics and webhook servers")
 	flag.StringVar(&watchNamespace, "watch-namespace", "", "Namespace to filter the list of watched objects")
-	flag.StringVar(&watchLabel, "watch-name", "", "Filter the list of watched objects by the value of their app.kubernetes.io/name label; they must also carry app.kubernetes.io/managed-by=vector-operator")
+	flag.StringVar(&watchLabel, "watch-name", "", "Set to vector to cache only objects with app.kubernetes.io/managed-by=vector-operator and app.kubernetes.io/name=vector or vector-configcheck")
 	flag.DurationVar(&configCheckTimeout, "configcheck-timeout", 300*time.Second, "configcheck timeout")
 	flag.BoolVar(&enableReconciliationInvalidPipelines, "enable-reconciliation-invalid-pipelines", false,
 		"Enable the reconciliation process for pipelines with invalid configurations")
 	flag.DurationVar(&reconciliationRetryDelay, "reconciliation-retry-delay", 30*time.Second, "Specify the delay before retrying the reconciliation process for pipelines")
+	flag.DurationVar(&secretRotationPollInterval, "secret-rotation-poll-interval", controller.DefaultSecretRotationPollInterval,
+		"With --watch-namespace or --watch-name, how often a pipeline re-reads the Secrets it references (10s to 24h); each pipeline adds up to a quarter of it to spread the reads")
 	flag.BoolVar(&enableConfigOptimization, "enable-config-optimization", false, "Collapse kubernetes_logs sources with identical settings into one source per group in generated agent configs. A Vector CR (whole agent) or an individual (Cluster)VectorPipeline (just its source) can opt out with the vector-operator.kaasops.io/config-optimization=disabled annotation")
 	flag.BoolVar(&enableCheckpointMigration, "enable-checkpoint-migration", false, "Migrate vector file checkpoints when the config optimization renames kubernetes_logs sources: the agent config secret name is bound to the optimization mode (switching it rolls the DaemonSet) and a checkpoint-merger init container consolidates checkpoints before vector starts")
 	flag.StringVar(&checkpointMergerImage, "checkpoint-merger-image", "", "Override the checkpoint-merger init container image (default kaasops/checkpoint-merger:<operator version>)")
@@ -121,6 +128,11 @@ func main() {
 
 	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&opts)))
 	setupLog.Info("build info", "version", buildinfo.Version)
+
+	if err := validateSecretRotationPollInterval(secretRotationPollInterval); err != nil {
+		setupLog.Error(err, "invalid flag")
+		os.Exit(1)
+	}
 
 	// if the enable-http2 flag is false (the default), http/2 should be disabled
 	// due to its vulnerabilities. More specifically, disabling http/2 will
@@ -189,7 +201,12 @@ func main() {
 		// Safe because main returns as soon as the manager stops.
 		LeaderElectionReleaseOnCancel: true,
 	}
-	customMgrOptions, err := setupCustomCache(&mgrOptions, watchNamespace, watchLabel)
+	podMonitors, err := k8s.ResourceExists(dc, monitorv1.SchemeGroupVersion.String(), monitorv1.PodMonitorsKind)
+	if err != nil {
+		setupLog.Error(err, "unable to discover the PodMonitor CRD")
+		os.Exit(1)
+	}
+	customMgrOptions, err := setupCustomCache(&mgrOptions, watchNamespace, watchLabel, podMonitors)
 	if err != nil {
 		setupLog.Error(err, "unable to set up custom cache settings")
 		os.Exit(1)
@@ -259,7 +276,8 @@ func main() {
 		// to one namespace and/or to operator-managed objects - so pipelines that
 		// actually reference Secrets get a periodic re-check instead. See
 		// PollSecretRotation and secretRotationPollInterval.
-		PollSecretRotation: watchNamespace != "" || watchLabel != "",
+		PollSecretRotation:         watchNamespace != "" || watchLabel != "",
+		SecretRotationPollInterval: secretRotationPollInterval,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "VectorPipeline")
 		os.Exit(1)
@@ -316,7 +334,20 @@ func main() {
 	}
 }
 
-func setupCustomCache(mgrOptions *ctrl.Options, namespace string, watchLabel string) (*ctrl.Options, error) {
+// validateSecretRotationPollInterval rejects a poll base outside 10s to 24h. The 10s floor
+// keeps the poll from coming sooner than the operator's own retry of a Secret it cannot
+// read yet.
+func validateSecretRotationPollInterval(d time.Duration) error {
+	if d < 10*time.Second || d > 24*time.Hour {
+		return fmt.Errorf("--secret-rotation-poll-interval must be between 10s and 24h, got %s", d)
+	}
+	return nil
+}
+
+func setupCustomCache(mgrOptions *ctrl.Options, namespace string, watchLabel string, podMonitors bool) (*ctrl.Options, error) {
+	// The operator never reads managedFields, and they are a large share of every cached object.
+	mgrOptions.Cache.DefaultTransform = cache.TransformStripManagedFields()
+
 	if namespace == "" && watchLabel == "" {
 		return mgrOptions, nil
 	}
@@ -325,52 +356,58 @@ func setupCustomCache(mgrOptions *ctrl.Options, namespace string, watchLabel str
 		namespace = cache.AllNamespaces
 	}
 
-	var labelSelector labels.Selector
+	labelSelector := labels.Everything()
 	if watchLabel != "" {
-		labelSelector = labels.Set{k8s.ManagedByLabelKey: "vector-operator", k8s.NameLabelKey: watchLabel}.AsSelector()
-	} else {
-		labelSelector = labels.Everything()
+		// Agent and aggregator objects all carry this name, so any other value drops them from the cache.
+		if watchLabel != "vector" {
+			return nil, fmt.Errorf("-watch-name must be \"vector\", got %q", watchLabel)
+		}
+		// Configcheck objects carry their own name label, so the selector must match it too.
+		names, err := labels.NewRequirement(k8s.NameLabelKey, selection.In, []string{watchLabel, configcheck.NameLabelValue})
+		if err != nil {
+			return nil, err
+		}
+		managedBy, err := labels.NewRequirement(k8s.ManagedByLabelKey, selection.Equals, []string{"vector-operator"})
+		if err != nil {
+			return nil, err
+		}
+		labelSelector = labels.NewSelector().Add(*managedBy, *names)
 	}
 
-	mgrOptions.Cache = cache.Options{
-		ByObject: map[client.Object]cache.ByObject{
-			&corev1.Pod{}: {
-				Namespaces: map[string]cache.Config{
-					namespace: {
-						LabelSelector: labelSelector,
-					},
-				},
-			},
-			&appsv1.DaemonSet{}: {
-				Namespaces: map[string]cache.Config{
-					namespace: {
-						LabelSelector: labelSelector,
-					},
-				},
-			},
-			&corev1.Service{}: {
-				Namespaces: map[string]cache.Config{
-					namespace: {
-						LabelSelector: labelSelector,
-					},
-				},
-			},
-			&corev1.Secret{}: {
-				Namespaces: map[string]cache.Config{
-					namespace: {
-						LabelSelector: labelSelector,
-					},
-				},
-			},
-			&corev1.ServiceAccount{}: {
-				Namespaces: map[string]cache.Config{
-					namespace: {
-						LabelSelector: labelSelector,
-					},
-				},
-			},
-		},
+	namespaced := []client.Object{
+		&corev1.Pod{},
+		&corev1.Service{},
+		&corev1.Secret{},
+		&corev1.ConfigMap{},
+		&corev1.ServiceAccount{},
+		&appsv1.DaemonSet{},
+		&appsv1.Deployment{},
+		&appsv1.StatefulSet{},
+		&autoscalingv2.HorizontalPodAutoscaler{},
+		&policyv1.PodDisruptionBudget{},
 	}
+	// The cache resolves every ByObject type at startup, so a missing CRD must stay out of the list.
+	if podMonitors {
+		namespaced = append(namespaced, &monitorv1.PodMonitor{})
+	}
+	byObject := map[client.Object]cache.ByObject{}
+	for _, obj := range namespaced {
+		byObject[obj] = cache.ByObject{
+			Namespaces: map[string]cache.Config{
+				namespace: {
+					LabelSelector: labelSelector,
+				},
+			},
+		}
+	}
+	if watchLabel != "" {
+		for _, obj := range []client.Object{&rbacv1.ClusterRole{}, &rbacv1.ClusterRoleBinding{}} {
+			byObject[obj] = cache.ByObject{Label: labelSelector}
+		}
+		// Namespaces carry no operator labels, so read them live rather than cache every Namespace.
+		mgrOptions.Client.Cache = &client.CacheOptions{DisableFor: []client.Object{&corev1.Namespace{}}}
+	}
+	mgrOptions.Cache.ByObject = byObject
 
 	return mgrOptions, nil
 }

@@ -629,7 +629,7 @@ var _ = Describe("Pipeline config check that could not run", func() {
 		result, err = reconcileOnce(r, vp)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(reads.n.Load()).To(Equal(int32(1)))
-		Expect(result.RequeueAfter).To(Equal(secretRotationPollInterval(client.ObjectKeyFromObject(vp))))
+		Expect(result.RequeueAfter).To(Equal(secretRotationPollInterval(client.ObjectKeyFromObject(vp), DefaultSecretRotationPollInterval)))
 
 		_, err = reconcileOnce(r, vp)
 		Expect(err).NotTo(HaveOccurred())

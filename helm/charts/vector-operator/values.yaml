@@ -74,7 +74,8 @@ annotations: {}
 # Args to path to operator
 args:
 #  - "-watch-namespace=vector" # Namespace to filter the list of watched objects
-#  - "-watch-name=vector-operator" # Filter the list of watched objects by the value of their app.kubernetes.io/name label; they must also carry app.kubernetes.io/managed-by=vector-operator
+#  - "-watch-name=vector" # Cache only objects with app.kubernetes.io/managed-by=vector-operator and app.kubernetes.io/name=vector or vector-configcheck (the only accepted value)
+#  - "-secret-rotation-poll-interval=1m" # With -watch-namespace or -watch-name, pipelines re-read the Secrets they reference every 1m plus up to a quarter of it (default 4m)
 #  - "-enable-reconciliation-invalid-pipelines=true" # Enable the reconciliation process for pipelines with invalid configurations
 #  - "-reconciliation-retry-delay=120s" # Specify the delay before retrying the reconciliation process for pipelines
 #  - "-enable-config-optimization" # Collapse kubernetes_logs sources with identical settings into one source per group (opt out per Vector CR or per (Cluster)VectorPipeline with the vector-operator.kaasops.io/config-optimization=disabled annotation)

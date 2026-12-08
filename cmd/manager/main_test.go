@@ -26,6 +26,19 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/event"
 )
 
+func TestValidateSecretRotationPollInterval(t *testing.T) {
+	for d, ok := range map[time.Duration]bool{
+		10*time.Second - 1: false,
+		10 * time.Second:   true,
+		24 * time.Hour:     true,
+		24*time.Hour + 1:   false,
+	} {
+		if err := validateSecretRotationPollInterval(d); (err == nil) != ok {
+			t.Errorf("%s: got error %v, want accepted=%v", d, err, ok)
+		}
+	}
+}
+
 // Under a continuous stream of pipeline events arriving faster than the debounce
 // delay, reconcileWithDelay must still flush queued agent reconciles. If it resets
 // its timer on every event it starves — agents never get reconciled and their config

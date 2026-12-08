@@ -163,14 +163,24 @@ func secretRotationPollInterval(key types.NamespacedName, base time.Duration) ti
 // later. A returned error needs no arming: controller-runtime requeues it with
 // backoff and ignores RequeueAfter entirely.
 func (r *PipelineReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
-	result, err := r.reconcile(ctx, req)
+	log := log.FromContext(ctx).WithValues("Pipeline", req.Name)
+	log.Info("start Reconcile Pipeline")
+	p, err := r.readPipeline(ctx, req)
+	var result ctrl.Result
+	if err != nil {
+		log.Error(err, "Failed to get Pipeline")
+	} else {
+		result, err = r.reconcile(ctx, req, p)
+	}
 	if err != nil || result.RequeueAfter > 0 {
 		r.readUncached.Store(req.NamespacedName, struct{}{})
 	}
 	if err != nil {
 		return result, err
 	}
-	return r.armSecretRotationPoll(ctx, req, result), nil
+	// Arm from the pipeline the body reconciled: after a retry it was read from the API
+	// server, and the cache may not show its Secret references yet.
+	return r.armSecretRotationPoll(p, result), nil
 }
 
 // armSecretRotationPoll lowers result's requeue to this pipeline's poll interval when
@@ -185,19 +195,10 @@ func (r *PipelineReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 //
 // A pipeline with no USED secret backend is left alone: nothing about it can change
 // behind the operator's back, so there is nothing to poll for. Declared-but-unreferenced
-// backends do not count, matching resolveRelatedSecrets' own used-refs-only rule.
-func (r *PipelineReconciler) armSecretRotationPoll(ctx context.Context, req ctrl.Request, result ctrl.Result) ctrl.Result {
-	if !r.PollSecretRotation {
-		return result
-	}
-
-	p, err := getPipeline(ctx, r.Client, req)
-	if err != nil || p == nil {
-		// Deleted, or unreadable this round. Nothing to poll for, and nothing worth
-		// failing the round over - the body already returned its own verdict.
-		return result
-	}
-	if len(p.GetSpec().Secret) == 0 {
+// backends do not count, matching resolveRelatedSecrets' own used-refs-only rule. A nil p
+// is a deleted pipeline, with nothing to poll for either.
+func (r *PipelineReconciler) armSecretRotationPoll(p pipeline.Pipeline, result ctrl.Result) ctrl.Result {
+	if !r.PollSecretRotation || p == nil || len(p.GetSpec().Secret) == 0 {
 		return result
 	}
 	used, err := config.UsedSecretBackends(p)
@@ -229,15 +230,9 @@ func (r *PipelineReconciler) readPipeline(ctx context.Context, req ctrl.Request)
 	return p, err
 }
 
-func (r *PipelineReconciler) reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+func (r *PipelineReconciler) reconcile(ctx context.Context, req ctrl.Request, pipelineCR pipeline.Pipeline) (ctrl.Result, error) {
 	log := log.FromContext(ctx).WithValues("Pipeline", req.Name)
 
-	log.Info("start Reconcile Pipeline")
-	pipelineCR, err := r.readPipeline(ctx, req)
-	if err != nil {
-		log.Error(err, "Failed to get Pipeline")
-		return ctrl.Result{}, err
-	}
 	// Secret index maintenance and resolution run before the workloads-not-found
 	// early return below: an operator restarted (empty in-memory index) in a cluster
 	// whose workload CRs only appear later would otherwise never index this

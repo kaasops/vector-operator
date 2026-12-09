@@ -27,18 +27,18 @@ spec:
           labels:
             severity: warning
           annotations:
-            summary: Vector optimized source stalled (likely head-of-line blocking)
+            summary: Vector optimized sources stalled (likely head-of-line blocking)
             description: >-
-              The collapsed kubernetes_logs source on pod {{`{{ $labels.pod }}`}} stopped
-              emitting events while it was flowing earlier. Under config optimization every
-              pipeline of a signature group shares this source, so one sink stuck with
+              All collapsed kubernetes_logs sources on pod {{`{{ $labels.pod }}`}} stopped
+              emitting events after flowing earlier. Under config optimization the
+              pipelines of a signature group share a collapsed source, so one sink stuck with
               buffer.when_full=block stalls the whole group; with a single large group this
               stops all logs. The VectorSinkFailing alert names the offending sink when it
               fails (transport errors or 5xx/429); a non-HTTP or silently hanging sink will
-              not show there, then check which sink destination is unreachable. Remedy: set
-              buffer.when_full=drop_newest or a
-              bounded request.retry_max_duration_secs on that sink, or exclude its pipeline
-              with the vector-operator.kaasops.io/config-optimization=disabled annotation.
+              not show there, then check which sink destination is unreachable. Remedy: fix
+              the destination, set buffer.when_full=drop_newest on that sink, or exclude its
+              pipeline with the vector-operator.kaasops.io/config-optimization=disabled
+              annotation.
               Heuristic: may also fire for an agent that has simply gone idle.
         # Cause: names the failing sink directly (component_id). Counts both transport
         # failures (errors_total: refused/DNS/TLS/timeout) and error responses
@@ -67,13 +67,15 @@ spec:
           annotations:
             summary: Vector sink {{`{{ $labels.component_id }}`}} on pod {{`{{ $labels.pod }}`}} is failing most requests
             description: >-
-              The HTTP sink {{`{{ $labels.component_id }}`}} on pod {{`{{ $labels.pod }}`}} is
-              failing the majority of its requests (transport errors or 5xx/429 responses).
+              The HTTP client component {{`{{ $labels.component_id }}`}} on pod
+              {{`{{ $labels.pod }}`}}, usually a sink, is failing the majority of its requests (transport errors or 5xx/429 responses).
               Under config optimization a stuck sink backpressures its whole signature group
               and can stall all of it (see VectorOptimizedSourceStalled). The component_id is
-              <namespace>-<pipeline>-<sinkKey> (dash-joined, not uniquely splittable; to map it
-              to the exact pipeline, grep the id in the agent config Secret).
-              Remedy: fix the destination, set buffer.when_full=drop_newest or a bounded
-              request.retry_max_duration_secs, or exclude its pipeline with the
-              vector-operator.kaasops.io/config-optimization=disabled annotation.
+              <namespace>-<pipeline>-<sinkKey>, or <pipeline>-<sinkKey> for a
+              ClusterVectorPipeline (dash-joined, not uniquely splittable; to map it to the
+              exact pipeline, compare it with the namespaces, names and sink keys of the
+              pipelines).
+              Remedy: fix the destination, set buffer.when_full=drop_newest, or exclude its
+              pipeline with the vector-operator.kaasops.io/config-optimization=disabled
+              annotation.
 {{- end }}

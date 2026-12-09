@@ -13,13 +13,13 @@ For easy install to Kubernetes you can use [Helm Chart](https://github.com/kaaso
 ## Add a chart helm repository
 Access a Kubernetes cluster.
 
-Add a chart helm repository with follow commands:
+Add the chart repository:
 ```bash
 helm repo add vector-operator https://kaasops.github.io/vector-operator/helm
 helm repo update
 ```
 
-List all charts and versions of vm repository available to installation:
+List the charts in the repository (add `--versions` to list every stable version):
 ```bash
 helm search repo vector-operator/
 ```
@@ -36,10 +36,11 @@ Export default values of `vector-operator` chart to file values.yaml:
 helm show values vector-operator/vector-operator > values.yaml
 ```
 Change the values according to the need of the environment in values.yaml file.
+Pass flags to the operator in the `args` value, see [Operator flags](operator-flags.md).
 
-Test the installation with command:
+Preview the installation (`--hide-secret` keeps the Secrets from your values out of the output):
 ```bash
-helm install vector-operator vector-operator/vector-operator -f values.yaml -n NAMESPACE --create-namespace --debug --dry-run
+helm install vector-operator vector-operator/vector-operator -f values.yaml -n NAMESPACE --create-namespace --dry-run --hide-secret
 ```
 
 Install chart with command:
@@ -51,17 +52,17 @@ helm install vector-operator vector-operator/vector-operator -f values.yaml -n N
 Get the pods lists by running these commands:
 ```bash
 kubectl get pods -A | grep 'vector-operator'
-# or list all resorces of vector-operator
+# or list all resources of vector-operator
 kubectl get all -n NAMESPACE | grep vector
 ```
 
-Get the application by running this commands:
+List the release:
 ```bash
 helm list -f vector-operator -n NAMESPACE
 ```
 
-See the history of versions of vector-operator application with command.
-```bah
+Show the revision history of the release:
+```bash
 helm history vector-operator -n NAMESPACE
 ```
 
@@ -70,6 +71,7 @@ Remove application with command.
 ```bash
 helm uninstall vector-operator -n NAMESPACE
 ```
+Helm does not delete the CRDs.
 
 
 # Installing by Manifest
@@ -120,6 +122,7 @@ rules:
   - ""
   resources:
   - secrets
+  - configmaps
   - pods
   - pods/log
   - serviceaccounts
@@ -175,6 +178,30 @@ rules:
   - update
   - watch
 - apiGroups:
+  - autoscaling
+  resources:
+  - horizontalpodautoscalers
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
+  - policy
+  resources:
+  - poddisruptionbudgets
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
   - observability.kaasops.io
   resources:
   - clustervectorpipelines
@@ -196,7 +223,9 @@ rules:
   - clustervectorpipelines/status
   - vectorpipelines/status
   - vectors/status
+  - vectors/finalizers
   - vectoraggregators/status
+  - vectoraggregators/finalizers
   - clustervectoraggregators/status
   verbs:
   - get
@@ -208,6 +237,13 @@ rules:
   - podmonitors
   verbs:
   - '*'
+- apiGroups:
+  - ""
+  resources:
+  - events
+  verbs:
+  - watch
+  - list
 EOF
 
 # Create ClusterRoleBinding for Vector Operator
@@ -262,8 +298,10 @@ spec:
 EOF
 ```
 
+To pass flags to the operator, add `args` to the container, see [Operator flags](operator-flags.md).
+
 ## Deploy test application (log-spamer)
-Deploy log-spamer application to cluster to test namespace
+Deploy the log-spamer application to the `test` namespace:
 ```bash
 # Create Namespace for tests
 kubectl create namespace test
@@ -340,7 +378,7 @@ Check Vector DaemonSet pods:
 kubectl get pod -n vector
 ```
 
-### Deploy minimal VectorPipeline CR for get log-spamer logs
+### Deploy a minimal VectorPipeline CR to collect log-spamer logs
 ```bash
 cat <<EOF | kubectl apply -f -
 apiVersion: observability.kaasops.io/v1alpha1
@@ -376,18 +414,18 @@ kubectl get vp -n test
 ```
 Output:
 ```bash
-NAME     AGE   VALID
-sample   48s   true
+NAME     AGE   VALID   ROLE
+sample   48s   true    agent
 ```
 
-After some times you can see log-spamer logs in Vector stdout:
+After a while, the log-spamer logs appear in the Vector agent output:
 ```bash
-kubectl logs -n vector -l app.kubernetes.io/instance=sample -f
+kubectl logs -n vector -l app.kubernetes.io/instance=sample --tail=20
 ```
 Output
 ```bash
-{"file":"/var/log/pods/vector_log-spamer-788b9ffbf5-nmz4m_9585867b-5457-4729-a682-db3bed0ffd67/log-spamer/0.log","kubernetes":{"container_id":"containerd://d280076162fcd9a1521a8054c215521c1f2d7a4e8e72fe63b2195dd2b7d99b7d","container_image":"zvlb/log-spamer:latest","container_name":"log-spamer","namespace_labels":{"kubernetes.io/metadata.name":"vector"},"node_labels":{"beta.kubernetes.io/arch":"amd64","beta.kubernetes.io/os":"linux","kubernetes.io/arch":"amd64","kubernetes.io/hostname":"kube-node13","kubernetes.io/os":"linux"},"pod_ip":"172.24.35.158","pod_ips":["172.24.35.158"],"pod_labels":{"app":"log-spamer","pod-template-hash":"788b9ffbf5"},"pod_name":"log-spamer-788b9ffbf5-nmz4m","pod_namespace":"vector","pod_node_name":"kube-node13","pod_owner":"ReplicaSet/log-spamer-788b9ffbf5","pod_uid":"9585867b-5457-4729-a682-db3bed0ffd67"},"message":"{\"level\":\"info\",\"time\":\"2022-11-01T12:03:31Z\",\"message\":\"3irbVba4Sf8qFC2i78UfjVzwUGzBu3m3AnbMbSTXkkyqTcAaLtuL6S39hAVfqx\"}","source_type":"kubernetes_logs","stream":"stderr","testfield":"test","timestamp":"2022-11-01T12:03:31.766514243Z","timestamp_end":"2022-11-01T12:03:31.766514243Z"}
-{"file":"/var/log/pods/vector_log-spamer-788b9ffbf5-nmz4m_9585867b-5457-4729-a682-db3bed0ffd67/log-spamer/0.log","kubernetes":{"container_id":"containerd://d280076162fcd9a1521a8054c215521c1f2d7a4e8e72fe63b2195dd2b7d99b7d","container_image":"zvlb/log-spamer:latest","container_name":"log-spamer","namespace_labels":{"kubernetes.io/metadata.name":"vector"},"node_labels":{"beta.kubernetes.io/arch":"amd64","beta.kubernetes.io/os":"linux","kubernetes.io/arch":"amd64","kubernetes.io/hostname":"kube-node13","kubernetes.io/os":"linux"},"pod_ip":"172.24.35.158","pod_ips":["172.24.35.158"],"pod_labels":{"app":"log-spamer","pod-template-hash":"788b9ffbf5"},"pod_name":"log-spamer-788b9ffbf5-nmz4m","pod_namespace":"vector","pod_node_name":"kube-node13","pod_owner":"ReplicaSet/log-spamer-788b9ffbf5","pod_uid":"9585867b-5457-4729-a682-db3bed0ffd67"},"message":"{\"level\":\"info\",\"time\":\"2022-11-01T12:03:31Z\",\"message\":\"SJtmGewiQcE9hnEtgCjxkzHZpWbvmTNB69temrBZ6pH3aMSGsa5WXFqPBRz7gVhmnYpmpQP7\"}","source_type":"kubernetes_logs","stream":"stderr","testfield":"test","timestamp":"2022-11-01T12:03:31.776769316Z","timestamp_end":"2022-11-01T12:03:31.776769316Z"}
+{"file":"/var/log/pods/test_log-spamer-788b9ffbf5-nmz4m_9585867b-5457-4729-a682-db3bed0ffd67/log-spamer/0.log","kubernetes":{"container_id":"containerd://d280076162fcd9a1521a8054c215521c1f2d7a4e8e72fe63b2195dd2b7d99b7d","container_image":"zvlb/log-spamer:latest","container_name":"log-spamer","namespace_labels":{"kubernetes.io/metadata.name":"test"},"node_labels":{"beta.kubernetes.io/arch":"amd64","beta.kubernetes.io/os":"linux","kubernetes.io/arch":"amd64","kubernetes.io/hostname":"kube-node13","kubernetes.io/os":"linux"},"pod_ip":"172.24.35.158","pod_ips":["172.24.35.158"],"pod_labels":{"app":"log-spamer","pod-template-hash":"788b9ffbf5"},"pod_name":"log-spamer-788b9ffbf5-nmz4m","pod_namespace":"test","pod_node_name":"kube-node13","pod_owner":"ReplicaSet/log-spamer-788b9ffbf5","pod_uid":"9585867b-5457-4729-a682-db3bed0ffd67"},"message":"{\"level\":\"info\",\"time\":\"2022-11-01T12:03:31Z\",\"message\":\"3irbVba4Sf8qFC2i78UfjVzwUGzBu3m3AnbMbSTXkkyqTcAaLtuL6S39hAVfqx\"}","source_type":"kubernetes_logs","stream":"stderr","testfield":"test","timestamp":"2022-11-01T12:03:31.766514243Z","timestamp_end":"2022-11-01T12:03:31.766514243Z"}
+{"file":"/var/log/pods/test_log-spamer-788b9ffbf5-nmz4m_9585867b-5457-4729-a682-db3bed0ffd67/log-spamer/0.log","kubernetes":{"container_id":"containerd://d280076162fcd9a1521a8054c215521c1f2d7a4e8e72fe63b2195dd2b7d99b7d","container_image":"zvlb/log-spamer:latest","container_name":"log-spamer","namespace_labels":{"kubernetes.io/metadata.name":"test"},"node_labels":{"beta.kubernetes.io/arch":"amd64","beta.kubernetes.io/os":"linux","kubernetes.io/arch":"amd64","kubernetes.io/hostname":"kube-node13","kubernetes.io/os":"linux"},"pod_ip":"172.24.35.158","pod_ips":["172.24.35.158"],"pod_labels":{"app":"log-spamer","pod-template-hash":"788b9ffbf5"},"pod_name":"log-spamer-788b9ffbf5-nmz4m","pod_namespace":"test","pod_node_name":"kube-node13","pod_owner":"ReplicaSet/log-spamer-788b9ffbf5","pod_uid":"9585867b-5457-4729-a682-db3bed0ffd67"},"message":"{\"level\":\"info\",\"time\":\"2022-11-01T12:03:31Z\",\"message\":\"SJtmGewiQcE9hnEtgCjxkzHZpWbvmTNB69temrBZ6pH3aMSGsa5WXFqPBRz7gVhmnYpmpQP7\"}","source_type":"kubernetes_logs","stream":"stderr","testfield":"test","timestamp":"2022-11-01T12:03:31.776769316Z","timestamp_end":"2022-11-01T12:03:31.776769316Z"}
 ```
 
 You can see field `testfield`, which we add in transform section in VectorPipeline
@@ -422,11 +460,14 @@ Before you roll the operator back to a version before v0.7.0, remove `spec.role`
 Skipping the CRD update can break the operator in subtle ways. For example, versions up to v0.4.1 shipped CRDs that declared the pipeline hash status field as `format: int32`; Kubernetes versions that enforce integer formats (observed on v1.36) reject status updates for pipelines whose hash exceeds the int32 range, and such pipelines are silently excluded from the generated vector config. v0.5.0 fixes the schema, but only if the updated CRDs are applied.
 
 # Cleanup
+These commands delete the namespaces of this guide and the operator CRDs. Deleting a CRD deletes every resource of its kind in the cluster, so run them only on a test cluster. If you installed the operator with Helm, run `helm uninstall` first and skip the two `vector-operator` RBAC commands.
 ```bash
 kubectl delete namespace test
 kubectl delete namespace vector
 kubectl delete clusterrole vector-operator
 kubectl delete clusterrolebinding vector-operator
+kubectl delete clusterrole sample-agent --ignore-not-found
+kubectl delete clusterrolebinding sample-agent --ignore-not-found
 kubectl delete -f config/crd/bases/observability.kaasops.io_vectors.yaml
 kubectl delete -f config/crd/bases/observability.kaasops.io_vectorpipelines.yaml
 kubectl delete -f config/crd/bases/observability.kaasops.io_clustervectorpipelines.yaml

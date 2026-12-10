@@ -11,11 +11,12 @@ leaderElection:
 
 image:
   repository: kaasops/vector-operator
-  tag: "" # rewrites Chart.AppVersion
+  tag: "" # defaults to the chart's appVersion
   pullPolicy: IfNotPresent
 
-# -- enables CRD creation and management.
-# -- with this option, if you remove this chart, all crd resources will be deleted with it.
+# -- not used by the chart templates. The CRDs are in the chart's crds/ directory:
+# -- Helm creates them on the first install (skip with --skip-crds), does not update
+# -- them on upgrade and does not delete them on uninstall.
 createCRD: true
 
 strategy: {}
@@ -65,20 +66,20 @@ rbac:
   annotations: {}
   extraLabels: {}
 
-# extra Labels for Pods, Deployment
+# extra labels for the operator Deployment (not added to its pods)
 extraLabels: {}
 
 # Annotations to be added to the deployment
 annotations: {}
 
-# Args to path to operator
+# Args to pass to the operator. The operator's flags are described in docs/operator-flags.md
 args:
-#  - "-watch-namespace=vector" # Namespace to filter the list of watched objects
-#  - "-watch-name=vector" # Cache only objects with app.kubernetes.io/managed-by=vector-operator and app.kubernetes.io/name=vector or vector-configcheck (the only accepted value)
+#  - "-watch-namespace=vector" # Cache Pods, Secrets, Deployments and the other objects the operator manages only in this namespace
+#  - "-watch-name=vector" # The only accepted value: cache only objects with app.kubernetes.io/managed-by=vector-operator and app.kubernetes.io/name=vector or vector-configcheck
 #  - "-secret-rotation-poll-interval=1m" # With -watch-namespace or -watch-name, pipelines re-read the Secrets they reference every 1m plus up to a quarter of it (default 4m)
-#  - "-enable-reconciliation-invalid-pipelines=true" # Enable the reconciliation process for pipelines with invalid configurations
-#  - "-reconciliation-retry-delay=120s" # Specify the delay before retrying the reconciliation process for pipelines
-#  - "-enable-config-optimization" # Collapse kubernetes_logs sources with identical settings into one source per group (opt out per Vector CR or per (Cluster)VectorPipeline with the vector-operator.kaasops.io/config-optimization=disabled annotation)
+#  - "-enable-reconciliation-invalid-pipelines=true" # Re-check pipelines that failed their config check every -reconciliation-retry-delay, even if they did not change
+#  - "-reconciliation-retry-delay=120s" # Delay between those re-checks (default 30s)
+#  - "-enable-config-optimization" # Collapse the kubernetes_logs sources of namespaced pipelines that differ only in their namespace into shared sources (opt out per Vector CR or per (Cluster)VectorPipeline with the vector-operator.kaasops.io/config-optimization=disabled annotation)
 #  - "-enable-checkpoint-migration" # Migrate vector file checkpoints when the config optimization renames sources: mode switches roll the agent DaemonSet and a checkpoint-merger init container consolidates checkpoints, avoiding a one-time re-read of retained logs
 
 vector:
@@ -111,8 +112,8 @@ clustervectorpipeline: {}
 openshift:
   enabled: false
 
-# PrometheusRule with two alerts: VectorOptimizedSourceStalled (the collapsed source
-# stalled, i.e. head-of-line blocking) and VectorSinkFailing (names the failing HTTP sink).
+# PrometheusRule with two alerts: VectorOptimizedSourceStalled (all collapsed sources of
+# an agent pod stopped emitting, e.g. head-of-line blocking) and VectorSinkFailing (names the failing HTTP sink).
 # Requires the Prometheus Operator CRDs AND the agent exposing vector_* metrics: set
 # spec.agent.internalMetrics: true on the Vector CR (off by default) so the agent runs an
 # internal_metrics -> prometheus_exporter pipeline; the operator's agent PodMonitor then
@@ -133,8 +134,8 @@ prometheusRule:
 # Operator metrics endpoint (controller-runtime: reconcile, workqueue, rest_client,
 # process metrics). When enabled, the chart adds a named `metrics` container port and
 # passes the matching --metrics-bind-address (and --metrics-secure) args to the operator;
-# metrics.* wins over duplicates in `args`. Disabled by default: the rendered
-# manifests are byte-for-byte identical to previous releases.
+# metrics.* wins over duplicates in `args`. Disabled by default: the chart then adds
+# no metrics port and no metrics args.
 metrics:
   enabled: false
   # -- false: plain HTTP on :8080, no auth;
@@ -153,8 +154,10 @@ metrics:
     # -- secure mode only: create a ServiceAccount + long-lived token Secret +
     # -- ClusterRole (get /metrics) + binding, and point the PodMonitor's
     # -- Authorization header at that token (a PodMonitor cannot use the Prometheus
-    # -- pod's own ServiceAccount token file). The token does not expire; rotate it
-    # -- by deleting the Secret (it is repopulated).
+    # -- pod's own ServiceAccount token file). The token does not expire. To rotate it,
+    # -- delete both the Secret and the `<fullname>-metrics-reader` ServiceAccount in the
+    # -- PodMonitor namespace, then run `helm upgrade`; deleting only the Secret can give the
+    # -- same token back.
     createScrapeIdentity: false
     # -- secure mode only: use an existing Secret for the scrape token instead of
     # -- createScrapeIdentity; secure mode requires one of the two

@@ -16,21 +16,22 @@
 ## Description
 The operator deploys and configures a vector agent daemonset on every node to collect container and application logs from the node file system.
 
-Connect us in Telegram - https://t.me/+Y0PzGa1d5DFiYThi
+Contact us on Telegram - https://t.me/+Y0PzGa1d5DFiYThi
 
 ## Features
 
 - [x] Building vector config from namespaced custom resources (kind: VectorPipeline)
 - [x] Configuration validation
-- [x] Full support of vector config options
+- [x] Sources, transforms and sinks in Vector's own config format
 - [x] Namespace isolation
-- [ ] Vector config optimization
+- [x] Vector config optimization (opt-in)
 - [x] Vector aggregator support
 
 [RoadMap](https://github.com/orgs/kaasops/projects/1)
 
 ## Documentation
 - Quick start [doc](https://github.com/kaasops/vector-operator/blob/main/docs/quick-start.md)
+- Operator flags [doc](https://github.com/kaasops/vector-operator/blob/main/docs/operator-flags.md)
 - Upgrading [doc](https://github.com/kaasops/vector-operator/blob/main/docs/quick-start.md#upgrading)
 - Design [doc](https://github.com/kaasops/vector-operator/blob/main/docs/design.md)
 - Specification [doc](https://github.com/kaasops/vector-operator/blob/main/docs/specification.md)
@@ -50,7 +51,6 @@ metadata:
   namespace: vector
 spec:
   agent:
-    service: true
     image: "timberio/vector:0.48.0-distroless-libc"
 ```
 
@@ -101,7 +101,7 @@ spec:
 This project aims to follow the Kubernetes [Operator pattern](https://kubernetes.io/docs/concepts/extend-kubernetes/operator/)
 
 It uses [Controllers](https://kubernetes.io/docs/concepts/architecture/controller/)
-which provides a reconcile function responsible for synchronizing resources untile the desired state is reached on the cluster
+which provide a reconcile function responsible for synchronizing resources until the desired state is reached on the cluster
 
 ### Test It Out
 1. Install the CRDs into the cluster:
@@ -119,12 +119,12 @@ make run
 **NOTE:** You can also run this in one step by running: `make install run`
 
 ### Modifying the API definitions
-If you are editing the API definitions, generate the manifests such as CRs or CRDs using:
+If you are editing the API definitions, generate the manifests such as CRDs and RBAC using:
 
 ```sh
 make manifests
 ```
 
-**NOTE:** Run `make --help` for more information on all potential `make` targets
+**NOTE:** Run `make help` for more information on all potential `make` targets
 
 More information can be found via the [Kubebuilder Documentation](https://book.kubebuilder.io/introduction.html)

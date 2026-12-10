@@ -35,6 +35,9 @@ var _ = Describe("Aggregator persistence", Label(config.LabelSmoke, config.Label
 		aggregator       = "persistent-aggregator-aggregator"
 		headlessSvc      = "persistent-aggregator-aggregator-headless"
 		dataPVC          = "data-persistent-aggregator-aggregator-0"
+
+		claimTemplatesAggregator = "claim-templates-aggregator-aggregator"
+		claimTemplatesPVC        = "data-claim-templates-aggregator-aggregator-0"
 	)
 
 	BeforeAll(func() {
@@ -100,6 +103,36 @@ var _ = Describe("Aggregator persistence", Label(config.LabelSmoke, config.Label
 			ports, err := f.Kubectl().GetWithJsonPath("service", headlessSvc, ".spec.ports")
 			Expect(err).NotTo(HaveOccurred())
 			Expect(ports).To(BeEmpty(), "the pipeline service should not be written over the headless service")
+		})
+	})
+
+	Context("Custom volume claim templates", func() {
+		It("should keep the claim metadata and create the data PVC", func() {
+			By("deploying a VectorAggregator with a claim template named data")
+			f.ApplyTestData("persistence/aggregator-claim-templates.yaml")
+
+			By("waiting for the StatefulSet with the data claim template")
+			Eventually(func() (string, error) {
+				return f.Kubectl().GetWithJsonPath("statefulset", claimTemplatesAggregator, ".spec.volumeClaimTemplates[0].metadata.name")
+			}, config.ServiceCreateTimeout, config.DefaultPollInterval).Should(Equal("data"), "the StatefulSet should get the data claim template")
+
+			By("verifying the claim template keeps its labels")
+			label, err := f.Kubectl().GetWithJsonPath("statefulset", claimTemplatesAggregator, ".spec.volumeClaimTemplates[0].metadata.labels.app")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(label).To(Equal("claim-templates"))
+
+			By("waiting for the StatefulSet to become ready")
+			Eventually(func() (string, error) {
+				return f.Kubectl().GetWithJsonPath("statefulset", claimTemplatesAggregator, ".status.readyReplicas")
+			}, config.ServiceCreateTimeout, config.DefaultPollInterval).Should(Equal("1"), "StatefulSet should have one ready replica")
+
+			By("verifying the per replica PVC is bound and has the template labels")
+			Eventually(func() (string, error) {
+				return f.Kubectl().GetWithJsonPath("pvc", claimTemplatesPVC, ".status.phase")
+			}, config.ServiceCreateTimeout, config.DefaultPollInterval).Should(Equal("Bound"), "the data PVC should be bound")
+			pvcLabel, err := f.Kubectl().GetWithJsonPath("pvc", claimTemplatesPVC, ".metadata.labels.app")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(pvcLabel).To(Equal("claim-templates"))
 		})
 	})
 })

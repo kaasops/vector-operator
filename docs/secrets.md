@@ -44,7 +44,7 @@ spec:
       inputs:
         - logs
       endpoints:
-        - "http://elasticsearch.example.com:9200"
+        - "https://elasticsearch.example.com:9200"
       auth:
         strategy: basic
         user: "SECRET[es.username]"
@@ -55,7 +55,9 @@ The backend alias (`es` above) must match `^[A-Za-z0-9_]+$`, enforced by a CEL r
 
 If the config check runs Vector older than 0.59, this example fails the check unless the sink's healthcheck is disabled. This includes the operator's default image (0.48). See [Config check and sink healthchecks](#config-check-and-sink-healthchecks).
 
-At config-build time the operator resolves every `SECRET[alias.key]` reference, rewrites it to Vector's native secrets mechanism (a `directory` backend), and copies only the referenced keys into an operator-managed aggregated Secret named `<workload>-secret-assets` in the Vector/aggregator workload's own namespace, mounted read-only at `/etc/vector/secrets`. The generated Vector config that ends up in the config Secret never contains the resolved values, only the rewritten `SECRET[...]` reference.
+At config-build time the operator resolves every `SECRET[alias.key]` reference, rewrites it to Vector's native secrets mechanism (a `directory` backend), and copies only the referenced keys into an operator-managed aggregated Secret named `<workload>-secret-assets` in the Vector/aggregator workload's own namespace, mounted read-only at `/etc/vector/secrets`. Here `<workload>` is the name of the workload's config Secret, for example `<name>-agent` for a Vector or `<name>-aggregator` for an aggregator. The generated Vector config that ends up in the config Secret never contains the resolved values, only the rewritten `SECRET[...]` reference.
+
+Each referenced key becomes a file in `/etc/vector/secrets`. The file name is built from the pipeline's namespace and name, the alias and the key, and must not exceed 253 characters, otherwise the pipeline becomes invalid. While any pipeline of the workload references a secret, the operator mounts the aggregated Secret as a volume named `secret-assets` and replaces a volume of yours with that name and a mount of yours with that name or at `/etc/vector/secrets`. The volume appears with the first such pipeline and goes away on a later reconcile after the last one, when the operator prunes the keys that are no longer referenced; both changes roll out new pods for the workload.
 
 For VectorPipeline the Secret is always read from the pipeline's own namespace; `namespace` is forbidden in `spec.secret` for VectorPipeline, which is what keeps one namespace from reading another's Secrets.
 
@@ -78,7 +80,7 @@ Everything else (alias syntax, `SECRET[alias.key]` references, aggregated Secret
 
 Updating the source Secret's data is enough; no pipeline edit is required. The operator syncs the aggregated `<workload>-secret-assets` Secret, kubelet refreshes the mounted volume on the workload's pods (typically within about a minute), and Vector reloads automatically via `--watch-config` once the new file content lands. The generated Vector config itself does not change on rotation, only the mounted secret file does.
 
-If a rotation removes a key that a running pipeline still references, the reload fails and Vector keeps running the previously loaded topology rather than dropping the affected sink.
+If a rotation removes a key that a pipeline still references, the pipeline becomes invalid, and its `.status.reason` names the missing key. The operator keeps the old value in the aggregated Secret while the published config still references it, and the next config it publishes for the workload leaves the pipeline out. The failed check does not trigger that publish by itself: the workload keeps running the previous config with the old value until it is reconciled for another reason, for example when its own spec changes or another of its pipelines passes a check, including a pipeline that reads another key of the same Secret.
 
 ## Validation and troubleshooting
 
@@ -87,7 +89,7 @@ The operator validates `spec.secret` references at config-build time, before `ve
 - `.status.configCheckResult` and `.status.reason` on the pipeline for the validation error.
 - `.status.relatedSecretsHash` on the pipeline, which tracks the identity and version of every Secret its `SECRET[...]` references actually use and changes whenever a referenced Secret rotates (even though the pipeline spec itself did not change). The value is derived only from Secret metadata, never from secret data, so it reveals nothing about the contents.
 
-A backend declared in `spec.secret` but never referenced by any `SECRET[...]` placeholder is ignored: it is not read, not watched for rotation, and its absence does not affect the pipeline.
+A backend declared in `spec.secret` but never referenced by any `SECRET[...]` placeholder is not read and not watched for rotation, so a missing Secret behind it does not affect the pipeline. Its `namespace` is still checked like that of any other backend.
 
 Transient failures (the referenced Secret temporarily missing, or an API error while reading it) are retried automatically about every 10 seconds; when the operator's Secret watch covers the Secret (the default — see the `--watch-namespace`/`--watch-name` limitations below), creating or updating it also triggers a reconcile immediately. Either way, once the Secret is fixed the pipeline recovers on its own. Spec-level errors (a reference to an alias not declared in `spec.secret`, `namespace` set on a VectorPipeline backend, or `namespace` missing on a ClusterVectorPipeline backend) are not retried: fix the pipeline spec, and the edit itself triggers the reconcile.
 
@@ -126,37 +128,47 @@ If the Vector is already blocked, adding the variable unblocks it. For a pipelin
 
 ## Limitation: `--watch-namespace`
 
-When the operator runs with `--watch-namespace`, automatic rotation detection (the mechanism behind the "typically within about a minute" reload above) only covers Secrets in the watched namespace(s). A Secret referenced from outside the watched namespaces (possible for a ClusterVectorPipeline backend) is still read correctly at reconcile time, but rotating it does not by itself trigger a reconcile: the watch cannot report that change, so it is the periodic re-check described below that picks it up.
+When the operator runs with `--watch-namespace`, automatic rotation detection (the mechanism behind the "typically within about a minute" reload above) only covers Secrets in the watched namespace. A Secret in any other namespace (the Secret of a VectorPipeline in another namespace that a Vector selects, or a ClusterVectorPipeline backend that points to one) is still read correctly at reconcile time, but rotating it does not by itself trigger a reconcile: the watch cannot report that change, so it is the periodic re-check described below that picks it up.
 
 When the operator runs with `--watch-name=vector` (the only accepted value), the Secret cache holds only objects with `app.kubernetes.io/managed-by=vector-operator` and an `app.kubernetes.io/name` of `vector` or `vector-configcheck`. An ordinary user pipeline Secret does not carry the `managed-by` label of the operator, so automatic rotation detection does not fire for it. The operator still reads values correctly on every reconcile, so a reconcile from any other cause (or an operator restart) picks up rotated values. When nothing else triggers one, the periodic re-check described below does.
 
-To keep rotation working in both cases, an operator started with either flag re-checks each pipeline that actually references a Secret every 4-5 minutes by default, so a rotation the watch cannot report is picked up on the next re-check instead of waiting for an unrelated reconcile. `--secret-rotation-poll-interval` sets the base of that interval (default `4m`, accepted from `10s` to `24h`); each pipeline re-checks at the base plus up to a quarter of it. The exact interval is derived from the pipeline's own namespace and name, which spreads the re-checks across the window and keeps each pipeline's schedule stable across operator restarts — a fixed interval would have a large cluster re-checking every pipeline in the same second. A re-check that finds nothing changed reads each referenced Secret once and ends without writing anything and without running a config check; only an actual change reaches the workload. The exception is an invalid pipeline under `--enable-reconciliation-invalid-pipelines`: like its regular retry, a re-check can rebuild its config and retry the applicable config checks, so a poll interval shorter than `--reconciliation-retry-delay` makes those checks run at the poll interval instead. The re-check is not enabled in default mode, where the watch already reports rotations on its own.
+To keep rotation working in both cases, an operator started with either flag re-checks each pipeline that actually references a Secret every 4-5 minutes by default, so a rotation the watch cannot report is picked up on the next re-check instead of waiting for an unrelated reconcile. `--secret-rotation-poll-interval` sets the base of that interval (default `4m`, accepted from `10s` to `24h`); each pipeline re-checks at the base plus up to a quarter of it. The exact interval is derived from the pipeline's own namespace and name, which spreads the re-checks across the window and keeps each pipeline's interval the same across operator restarts — a fixed interval would have a large cluster re-checking every pipeline in the same second. A re-check that finds nothing changed reads each referenced Secret once and ends without writing anything and without running a config check; only an actual change reaches the workload. The exception is an invalid pipeline under `--enable-reconciliation-invalid-pipelines`: like its regular retry, a re-check can rebuild its config and retry the applicable config checks, so a poll interval shorter than `--reconciliation-retry-delay` makes those checks run at the poll interval instead. The re-check is not enabled in default mode, where the watch already reports rotations on its own.
 
-A rotation can also be pulled in immediately, without waiting for the next re-check: set or change an annotation of your own on the pipeline, for example `kubectl annotate --overwrite vectorpipeline/app rotated-at="$(date -Is)"`. The annotation's name and value carry no meaning to the operator — an annotation change is simply one of the two edits that wake a pipeline reconcile, and that reconcile re-reads every referenced Secret straight from the API server, independently of what the operator's cache holds or is scoped to. If the values did rotate, the workload is rebuilt with the new ones; if nothing actually changed, the reconcile stops early and touches nothing, so the annotation is safe to set as often as you like.
+A rotation can also be pulled in immediately, without waiting for the next re-check: set or change an annotation of your own on the pipeline, for example `kubectl -n team-a annotate --overwrite vectorpipeline/es-pipeline rotated-at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"`. The annotation's name and value carry no meaning to the operator — an annotation change wakes a pipeline reconcile just as a spec or label change does, and that reconcile re-reads every referenced Secret straight from the API server, independently of what the operator's cache holds or is scoped to. If the values did rotate and the pipeline passes its check, the workload is rebuilt with the new ones; if nothing actually changed, the reconcile stops early and touches nothing, with the same exception for an invalid pipeline as above, so the annotation is safe to set as often as you like.
 
 ## Limitation: what a value may contain
 
-A `SECRET[alias.key]` reference is replaced by the key's **content**, not by a path to a file holding it, and Vector substitutes that content into the config text before parsing it. The operator publishes that config as JSON, so a value has to be representable inside a JSON string. Values that are not are rejected up front, before ever reaching a config:
+A `SECRET[alias.key]` reference is replaced by the key's **content**, not by a path to a file holding it, and Vector before 0.62 substitutes that content into the config text before parsing it. The operator publishes that config as JSON, so a value has to be safe inside a JSON string as is, without escaping. Values that are not are rejected up front, on any Vector version, before ever reaching a config:
 
 - it must be valid UTF-8 — Vector's `directory` secrets backend reads the mounted file expecting UTF-8;
 - no double quote (`"`) — it closes the surrounding JSON string early, corrupting every field after it;
-- no backslash (`\`) — depending on the character next to it, it either breaks the parse or forms a *valid* escape sequence that decodes to different bytes than the Secret holds, which both Vector and `vector validate` accept silently;
-- no raw control byte (0x00–0x1F).
+- no backslash (`\`) — depending on the character next to it, it either breaks the parse or forms a *valid* escape sequence that decodes to different bytes than the Secret holds, which Vector accepts silently;
+- no raw control byte (0x00–0x1F), including a trailing newline.
 
-An empty value is left alone, and anything else valid UTF-8 can express — ordinary text, `/`, non-ASCII Unicode — passes through untouched. A value that fails the check marks the pipeline invalid like any other validation error: `.status.configCheckResult` becomes `false` and `.status.reason` names the Secret and key, never the value or any part of it. Recovery is automatic once the Secret is rotated to a value that satisfies the contract.
+Anything else valid UTF-8 can express — ordinary text, `/`, non-ASCII Unicode — passes through untouched. An empty value passes this check too, but Vector's `directory` backend refuses an empty secret file, so a referenced key must not be empty. A value that fails the check marks the pipeline invalid like any other validation error: `.status.configCheckResult` becomes `false` and `.status.reason` names the Secret and key, never the value or any part of it. Recovery is automatic once the Secret is rotated to a value that satisfies the contract.
 
-This makes the feature a fit for single-line credentials — passwords, tokens, usernames, connection strings — and not for certificate or private-key material, which is multi-line by nature. The obstacle is the transport rather than the sink options themselves: Vector's `ca_file`/`crt_file`/`key_file` do accept inline PEM in place of a path, and for `kafka` it passes such material to librdkafka through its `ssl.ca.pem`/`ssl.certificate.pem`/`ssl.key.pem` properties instead of the `.location` ones, which take a path only. So for a `kafka` sink using TLS, keep the certificate and key as ordinary files — mounted through `volumes`/`volumeMounts` on the Vector CR — and use `spec.secret` for the single-line credentials next to them:
+This makes the feature a fit for single-line credentials — passwords, tokens, usernames, connection strings — and not for certificate or private-key material, which is multi-line by nature. The obstacle is the transport rather than the sink options themselves: Vector's `ca_file`/`crt_file`/`key_file` do accept inline PEM in place of a path, and for `kafka` it passes such material to librdkafka through its `ssl.ca.pem`/`ssl.certificate.pem`/`ssl.key.pem` properties instead of the `.location` ones, which take a path only. So for a `kafka` sink using TLS, keep the certificate and key as ordinary files mounted into the Vector pods, and use `spec.secret` for the single-line credentials next to them. Here the `kafka` backend points to a Secret with `username` and `password` keys:
 
 ```yaml
-sinks:
-  out:
-    type: kafka
-    inputs: [logs]
-    bootstrap_servers: "kafka.example.com:9093"
-    auth:
+spec:
+  secret:
+    kafka:
+      type: kubernetes_secret
+      name: kafka-creds
+  sources:
+    logs:
+      type: kubernetes_logs
+  sinks:
+    out:
+      type: kafka
+      inputs: [logs]
+      bootstrap_servers: "kafka.example.com:9093"
+      topic: logs
+      encoding:
+        codec: json
       tls:
         enabled: true
-        # mounted on the Vector CR, not carried through spec.secret
+        # a file mounted into the pods, not carried through spec.secret
         ca_file: /etc/vector/tls/ca.crt
       sasl:
         enabled: true
@@ -164,6 +176,8 @@ sinks:
         username: "SECRET[kafka.username]"
         password: "SECRET[kafka.password]"
 ```
+
+Mount the file into every Vector that selects the pipeline, through `spec.agent.volumes` and `spec.agent.volumeMounts`; a Secret or ConfigMap that holds it has to be in the Vector's namespace, not the pipeline's. Setting these lists replaces the operator's defaults, so keep the default entries your sources need; see `volumes` in the [specification](specification.md). A pipeline that runs on an aggregator takes the file from the aggregator's `spec.volumes` and `spec.volumeMounts` instead. The `kafka` healthcheck connects with the SASL credentials, so the [config check note](#config-check-and-sink-healthchecks) applies to this example as well.
 
 ## Limitation: flat-key collisions across pipelines
 

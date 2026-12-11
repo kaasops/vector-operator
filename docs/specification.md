@@ -286,7 +286,7 @@ A VectorAggregator runs Vector in its own namespace as a Deployment, or as a Sta
     </tr>
     <tr>
       <td>podDisruptionBudget</td>
-      <td>Creates a PodDisruptionBudget for the aggregator pods when <code>enabled</code> is <code>true</code> and <code>replicas</code>, or <code>autoscaling.maxReplicas</code> when autoscaling is enabled, is greater than 1. Fields: <code>enabled</code>, <code>minAvailable</code>, <code>maxUnavailable</code>, <code>unhealthyPodEvictionPolicy</code>. If both <code>minAvailable</code> and <code>maxUnavailable</code> are set, <code>minAvailable</code> is used; if neither is set, the budget allows one unavailable pod. <code>unhealthyPodEvictionPolicy</code> defaults to <code>AlwaysAllow</code>. By default - not created. See <a href="aggregator.md">Aggregator</a></td>
+      <td>Creates a PodDisruptionBudget for the aggregator pods when <code>enabled</code> is <code>true</code> and <code>replicas</code>, or <code>autoscaling.maxReplicas</code> when autoscaling is enabled, is greater than 1. Fields: <code>enabled</code>, <code>minAvailable</code>, <code>maxUnavailable</code>, <code>unhealthyPodEvictionPolicy</code>. If both <code>minAvailable</code> and <code>maxUnavailable</code> are set, <code>minAvailable</code> is used; if neither is set, the budget allows one unavailable pod. <code>unhealthyPodEvictionPolicy</code> defaults to <code>AlwaysAllow</code>. By default - not created. See <a href="aggregator.md#pod-disruption-budget">Pod disruption budget</a></td>
     </tr>
     <tr>
       <td>eventCollector</td>

@@ -1,3 +1,4 @@
+# Aggregator autoscaling
 
 The `Autoscaling` feature enables the Vector Operator to automatically deploy, configure, and manage a native Kubernetes Horizontal Pod Autoscaler (HPA) resource for your Vector aggregator. 
 

@@ -25,7 +25,7 @@ python3 ../scripts/generate_report.py
 - Shows test stability across multiple runs (flaky tests, always-failing tests, etc.)
 
 **Requirements:**
-- Python 3.6+
+- Python 3.12 or later
 - Test results in `test/e2e/results/run-YYYY-MM-DD-HHMMSS/` format
 
 **Output:**

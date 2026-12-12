@@ -14,23 +14,22 @@ For each Vector resource, the Operator deploys a properly configured DaemonSet i
 For each Vector resource, the Operator adds:
 - DaemonSet with Vector
 - Secret with Vector Configuration file
-- Service. (For connect to Vector API, or scrape Vector metrics, if enabled)
-- ServiceAccount/ClusterRole/ClusterRoleBinding for get access to Kubernetes API
+- Secret with the values that the selected pipelines read through `spec.secret`, if any; see [pipeline secrets](secrets.md)
+- Service for the Vector API, if `api.enabled` is true
+- ServiceAccount/ClusterRole/ClusterRoleBinding for access to the Kubernetes API
+- PodMonitor, if `internalMetrics` is true and the PodMonitor CRD is installed
 
 ## Restrictions
 - Currently tested only ONE installation Vector on Kubernetes cluster
 
-## Planned
-- Add features for compress Vector configuration file. (Delete duplicates sources/Transforms/Sinks. Compress to gzip)
-
 ## Specification
-Specification access to [this](https://github.com/kaasops/vector-operator/blob/main/docs/specification.md#vector-spec) page
+See the [Vector specification](specification.md#vector-spec).
 
 
 # VectorPipeline
 The `VectorPipeline` is a namespace-scoped CRD.
 The `VectorPipeline` CRD defines Sources, Transforms and Sinks rules for Vector.
-All `VectorPipelines`, with validated configuration file, added to Vector configuration file.
+A valid `VectorPipeline` is added to the configuration of each Vector, and of each VectorAggregator in the pipeline's namespace, of its role (see below) whose `spec.selector` matches the pipeline's labels or is not set.
 The pipeline role is determined automatically based on source types, or pinned with `spec.role`:
 
 **Agent role** (routed to Vector DaemonSet):
@@ -52,12 +51,12 @@ The pipeline role is determined automatically based on source types, or pinned w
 - Every aggregator replica runs the same config. A source that pulls data, such as `http_client` or `prometheus_scrape`, polls on each replica independently; the operator does not split the targets between replicas.
 
 ## Specification
-Specification access to [this](https://github.com/kaasops/vector-operator/blob/main/docs/specification.md#vectorpipelinespec-clustervectorpipelinespec) page
+See the [pipeline specification](specification.md#vectorpipelinespec-clustervectorpipelinespec).
 
 # ClusterVectorPipeline
 The `ClusterVectorPipeline` is a cluster-scoped CRD.
 The `ClusterVectorPipeline` CRD defines Sources, Transforms and Sinks rules for Vector.
-All `ClusterVectorPipelines`, with validated configuration file, added to Vector configuration file.
+A valid `ClusterVectorPipeline` is added to the configuration of each Vector or ClusterVectorAggregator of its role (see below) whose `spec.selector` matches the pipeline's labels or is not set.
 The pipeline role is determined automatically based on source types, or pinned with `spec.role`:
 
 **Agent role** (routed to Vector DaemonSet):
@@ -78,28 +77,43 @@ The pipeline role is determined automatically based on source types, or pinned w
 - Every aggregator replica runs the same config. A source that pulls data, such as `http_client` or `prometheus_scrape`, polls on each replica independently; the operator does not split the targets between replicas.
 
 ## Specification
-Specification access to [this](https://github.com/kaasops/vector-operator/blob/main/docs/specification.md#vectorpipelinespec-clustervectorpipelinespec) page
+See the [pipeline specification](specification.md#vectorpipelinespec-clustervectorpipelinespec).
 
 
 # VectorAggregator
 The `VectorAggregator` CRD declaratively defines a Vector aggregator installation to run in a Kubernetes cluster.
-For each VectorAggregator resource, the Operator deploys a properly configured Deployment in the same namespace.
+For each VectorAggregator resource, the Operator deploys a properly configured Deployment in the same namespace, or a StatefulSet if `persistence.enabled` is true or `persistence.volumeClaimTemplates` is not empty.
 For each VectorAggregator resource, the Operator adds:
-- Deployment with Vector
+- Deployment with Vector, or StatefulSet with a headless Service, see [Deployment versus StatefulSet](aggregator-persistence.md#deployment-versus-statefulset)
 - Secret with Vector Configuration file
-- Service. (For connect to Vector API, or scrape Vector metrics, if enabled)
-- ServiceAccount/ClusterRole/ClusterRoleBinding for get access to Kubernetes API
+- Secret with the values that the selected pipelines read through `spec.secret`, if any; see [pipeline secrets](secrets.md)
+- Services for pipelines that have a `kubernetes_events` source, a source with an `address` in the form `host:port`, or an `opentelemetry` source and `spec.role: aggregator` (see [Pipeline Services](aggregator.md#pipeline-services)), and for the Vector API if `api.enabled` is true
+- ServiceAccount/ClusterRole/ClusterRoleBinding for access to the Kubernetes API
+- PodMonitor, if `internalMetrics` is true and the PodMonitor CRD is installed
+- HorizontalPodAutoscaler, if `autoscaling.enabled` is true
+- PodDisruptionBudget, if `podDisruptionBudget.enabled` is true and the aggregator can have more than one replica
+- Event collector Deployment `<name>-event-collector` with its ConfigMap, Service and RBAC objects, if a selected pipeline has a `kubernetes_events` source
 
 ## Restrictions
 - It only forms a configuration from VectorPipelines in the same namespace as the aggregator
 
 ## Specification
-Specification access to [this](https://github.com/kaasops/vector-operator/blob/main/docs/specification.md#vectoraggregator-spec) page
+See the [VectorAggregator](aggregator.md#vectoraggregator) page.
 
 
 # ClusterVectorAggregator
 The `ClusterVectorAggregator` is a cluster-scoped CRD that works like VectorAggregator but with ClusterVectorPipelines.
+The Operator creates its Deployment or StatefulSet, Services and other namespaced objects in `spec.resourceNamespace`. Changing the field later does not move them; see [ClusterVectorAggregator](aggregator.md#clustervectoraggregator).
 
 ## Restrictions
 - It works only with ClusterVectorPipelines
+
+
+# Reconciliation
+- The pipeline controller checks a VectorPipeline or ClusterVectorPipeline when it is created, when its spec, its labels or an annotation that affects the check changes, such as `vector-operator.kaasops.io/force-configcheck` (see [force config check](force-configcheck.md)), or when a Secret it reads through `spec.secret` changes. For each Vector or aggregator that selects the pipeline, it builds a config with this pipeline alone and, unless that workload disables config checks, runs a config check on it. The result goes to the pipeline's `.status`.
+- When a pipeline passes the check or is deleted, the operator queues a reconcile of every Vector and aggregator. It collects these requests and every 10 seconds passes on at most one per Vector or aggregator, so a burst of pipeline changes does not cause one reconcile per change.
+- A Vector or aggregator reconcile merges the valid pipelines it selects into one config. If the config, or the `env`, `envFrom`, `volumes` or `volumeMounts` of the workload, changed since the last applied config, it runs a config check first. If `vector validate` rejects the config, the new config is not published, and the reason goes to the workload's `.status`; if the check cannot finish, for example on a timeout, the new config is not published either, and the reconcile is retried. The config is stored as JSON in a Secret that is mounted into the pods. With `compressConfigFile`, the Secret holds the config gzip-compressed, and a config-reloader init container and sidecar unpack it in the pod.
+- A config check runs `vector validate` in a temporary pod in the namespace of the workload. `--configcheck-timeout` (300s by default) bounds the check from its setup, including creating the pod, to the pod's result. `configCheck.disabled: true` turns the checks off for a workload.
+- The event collector of an aggregator is a separate Deployment, `<aggregator name>-event-collector`. It watches Kubernetes Events in the namespace of the pipeline (all namespaces for a ClusterVectorPipeline) and sends them over gRPC to the aggregator. In the aggregator config, the operator replaces the pipeline's `kubernetes_events` source with a `vector` source that receives these events.
+- By default the operator caches the objects it reads in all namespaces. `--watch-namespace=<namespace>` limits the cache of Pods, Services, Secrets, ConfigMaps, ServiceAccounts, DaemonSets, Deployments, StatefulSets, HorizontalPodAutoscalers, PodDisruptionBudgets and PodMonitors to that namespace. `--watch-name=vector`, the only accepted value, limits the cache of these kinds, and of ClusterRoles and ClusterRoleBindings, to objects labelled `app.kubernetes.io/managed-by=vector-operator` with `app.kubernetes.io/name` set to `vector` or `vector-configcheck`. The custom resources are watched in all namespaces in every mode. For where workloads can run with `--watch-namespace`, see [operator flags](operator-flags.md#--watch-namespace); for the effect on pipeline Secrets, see [pipeline secrets](secrets.md).
 

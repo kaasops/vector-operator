@@ -17,7 +17,9 @@ limitations under the License.
 package e2e
 
 import (
+	"encoding/base64"
 	"fmt"
+	"strings"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -119,6 +121,38 @@ var _ = Describe("Normal Mode", Label(config.LabelSmoke, config.LabelFast), Orde
 			Eventually(func() (string, error) {
 				return f.Kubectl().GetWithJsonPath("service", serviceName, ".spec.ports[*].port")
 			}, config.ServiceCreateTimeout, config.DefaultPollInterval).Should(Equal("4317 4318"))
+		})
+	})
+
+	Context("Glob inputs", func() {
+		It("should expand a glob input only over the pipeline's own components", func() {
+			By("creating a second pipeline")
+			f.ApplyTestData("normal-mode/pipeline-glob-second.yaml")
+			f.WaitForPipelineValid("shared-in-b")
+
+			By("creating a pipeline whose sink takes \"*\"")
+			f.ApplyTestData("normal-mode/pipeline-glob-inputs.yaml")
+			f.WaitForPipelineValid("shared-in")
+
+			By("verifying the glob became the pipeline's own source")
+			Eventually(func() error {
+				encoded, err := f.Kubectl().GetWithJsonPath("secret", "normal-aggregator-aggregator", ".data['config\\.json']")
+				if err != nil {
+					return err
+				}
+				raw, err := base64.StdEncoding.DecodeString(encoded)
+				if err != nil {
+					return err
+				}
+				cfg := string(raw)
+				if !strings.Contains(cfg, f.Namespace()+"-shared-in-out") {
+					return fmt.Errorf("aggregator config has no shared-in sink yet")
+				}
+				if strings.Contains(cfg, "shared-in-*") {
+					return fmt.Errorf("aggregator config still has the glob input: %s", cfg)
+				}
+				return nil
+			}, config.ServiceCreateTimeout, config.DefaultPollInterval).Should(Succeed())
 		})
 	})
 

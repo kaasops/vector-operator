@@ -98,19 +98,24 @@ func BuildAggregatorConfig(params VectorConfigParams, pipelines ...pipeline.Pipe
 			cfg.Sources[v.Name] = settings
 			comps = append(comps, settings.Options)
 		}
+		own := ownComponents(p)
 		for k, v := range p.Transforms {
 			v.Name = addPrefix(pipeline.GetNamespace(), pipeline.GetName(), k)
-			for i, inputName := range v.Inputs {
-				v.Inputs[i] = addPrefix(pipeline.GetNamespace(), pipeline.GetName(), inputName)
+			inputs, err := prefixInputs(pipeline.GetNamespace(), pipeline.GetName(), k, v.Inputs, own)
+			if err != nil {
+				return nil, err
 			}
+			v.Inputs = inputs
 			cfg.Transforms[v.Name] = v
 			comps = append(comps, v.Options)
 		}
 		for k, v := range p.Sinks {
 			v.Name = addPrefix(pipeline.GetNamespace(), pipeline.GetName(), k)
-			for i, inputName := range v.Inputs {
-				v.Inputs[i] = addPrefix(pipeline.GetNamespace(), pipeline.GetName(), inputName)
+			inputs, err := prefixInputs(pipeline.GetNamespace(), pipeline.GetName(), k, v.Inputs, own)
+			if err != nil {
+				return nil, err
 			}
+			v.Inputs = inputs
 			cfg.Sinks[v.Name] = v
 			comps = append(comps, v.Options)
 		}

@@ -105,7 +105,7 @@ The config check pod runs `vector validate`. Before Vector 0.59, it does not res
 
 There are two ways to fix it:
 
-- run the config check on Vector 0.59 or newer. To change only the check pod, set `configCheck.image`. If it is not set, the check uses the workload `image`. For a Vector these fields are under `spec.agent`, for an aggregator under `spec`. If other pipelines of the same Vector use `${VAR}` credentials, read [Pipelines with `${VAR}` credentials](#pipelines-with-var-credentials) first;
+- run the config check on Vector 0.59 or newer. To change only the check pod, set `configCheck.image` (see [ConfigCheck Spec](specification.md#configcheck-spec)). If it is not set, the check uses the workload `image`. For a Vector these fields are under `spec.agent`, for an aggregator under `spec`. If other pipelines of the same Vector use `${VAR}` credentials, read [Pipelines with `${VAR}` credentials](#pipelines-with-var-credentials) first;
 - disable the healthcheck on the sink: `healthcheck: {enabled: false}`. This works for the `aws_s3` and `elasticsearch` cases above. The running Vector still resolves the secret, but it does not run this healthcheck either. With the default `api_version: auto`, the `elasticsearch` sink still asks the server for its version during the check, using the placeholder as credentials. This request fails and Vector logs a warning, but the check passes.
 
 By default, a pipeline that has already failed the check is not checked again when only the image changes. After switching the image, set or change the `vector-operator.kaasops.io/force-configcheck` annotation on that pipeline to check it again. See [Force ConfigCheck](force-configcheck.md).

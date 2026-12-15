@@ -37,8 +37,16 @@ Contact us on Telegram - https://t.me/+Y0PzGa1d5DFiYThi
 - Specification [doc](https://github.com/kaasops/vector-operator/blob/main/docs/specification.md)
 - Secure credentials [doc](https://github.com/kaasops/vector-operator/blob/main/docs/secure-credential.md)
 - Pipeline secrets [doc](https://github.com/kaasops/vector-operator/blob/main/docs/secrets.md)
-- Collect logs from file [doc](https://github.com/kaasops/vector-operator/blob/main/docs/logs-from-file.md)
-- Collect journald services logs [doc](https://github.com/kaasops/vector-operator/blob/main/docs/journald-logs.md)
+- Logs from a file [doc](https://github.com/kaasops/vector-operator/blob/main/docs/logs-from-file.md)
+- Journald logs [doc](https://github.com/kaasops/vector-operator/blob/main/docs/journald-logs.md)
+- Kubernetes events (experimental) [doc](https://github.com/kaasops/vector-operator/blob/main/docs/kubernetes-events.md)
+- Aggregator [doc](https://github.com/kaasops/vector-operator/blob/main/docs/aggregator.md)
+- Aggregator autoscaling [doc](https://github.com/kaasops/vector-operator/blob/main/docs/aggregator-autoscaling.md)
+- Aggregator persistence [doc](https://github.com/kaasops/vector-operator/blob/main/docs/aggregator-persistence.md)
+- Config optimization [doc](https://github.com/kaasops/vector-operator/blob/main/docs/config-optimization.md)
+- Force ConfigCheck via annotation [doc](https://github.com/kaasops/vector-operator/blob/main/docs/force-configcheck.md)
+- Monitoring and Grafana dashboard [doc](https://github.com/kaasops/vector-operator/blob/main/docs/monitoring.md)
+- CI/CD [doc](https://github.com/kaasops/vector-operator/blob/main/docs/ci-cd.md)
 
 
 ## Configuration Examples

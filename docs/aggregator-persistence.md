@@ -1,3 +1,5 @@
+# Aggregator persistence
+
 The `persistence` feature gives the Vector aggregator durable storage for its `data_dir`, backed by a persistent volume per replica, so that disk buffered events survive a pod restart or reschedule. When it is enabled the operator renders the aggregator as a StatefulSet instead of the default Deployment.
 
 Persistence provides the durable storage only. It does not turn on disk buffering: configure a disk buffer on each sink that needs it. See [Enabling disk buffering](#enabling-disk-buffering) below.
